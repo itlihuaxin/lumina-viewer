@@ -1,0 +1,24 @@
+name: 功能建议
+description: 提出新功能、格式支持或性能优化想法
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 需求背景 / 使用场景
+      description: 这个功能想解决什么痛点或提升什么体验？
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望方案
+      description: 描述你期望的交互方式或功能表现。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 参考或替代方案（可选）
+      description: 是否有其他图片查看器的类似交互可供参考？

@@ -1,0 +1,41 @@
+name: Bug 反馈
+description: 反馈程序崩溃、显示异常或交互问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰简洁地描述你遇到的问题。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 一步步说明如何复现该问题。
+      placeholder: |
+        1. 打开某张图片（例如 PNG / WebP / GIF / SVG）
+        2. 执行某项操作（例如缩放、旋转、删除等）
+        3. 出现异常现象
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 你期望程序应该如何表现？
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: Windows 版本、显卡型号、Lumina 版本（或编译的 commit）
+      placeholder: "Windows 11 24H2 / RTX 4060 / v0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息（截图 / 日志 / 样本图片格式）
+      description: 如有截图、报错输出或特定格式说明，请附在此处。
