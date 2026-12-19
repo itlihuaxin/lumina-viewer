@@ -7,26 +7,72 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui::RenderImage;
-use image::{Delay, Frame, RgbaImage};
-use smallvec::SmallVec;
+use image::RgbaImage;
 
 use crate::image_engine::budget::{DecodeBudget, DecodeRole};
-use crate::image_engine::decode::{
-    apply_transform, bgra_bytes_to_rgba, decode_image_file_with_budget, swap_rb_in_place,
-};
+use crate::image_engine::decode::{apply_transform, decode_image_file_with_budget};
 use crate::image_engine::loader::LoadKey;
+use crate::model::session::RenderId;
 use crate::model::{ImageMetadata, TransformState};
 
 pub const PREFETCH_BUDGET_SKIP_PREFIX: &str = "__PREFETCH_BUDGET_SKIP__:";
 
-/// Holds a single BGRA pixel representation inside `base_render` (eliminating permanent
-/// duplicate RGBA + BGRA frame buffers in RAM).
+/// Single decoded RGBA8 animation/static frame stored in-place (zero BGRA conversion needed for egui).
+#[derive(Clone)]
+pub struct RenderFrameData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+    #[allow(dead_code)]
+    pub delay_ms: u32,
+}
+
+/// Immutable, framework-agnostic pixel container holding a single straight-RGBA8 copy
+/// of all frames plus a unique `RenderId` for GPU texture identity and paint-state tracking.
+pub struct RenderFrames {
+    pub id: RenderId,
+    pub frames: Vec<RenderFrameData>,
+}
+
+impl RenderFrames {
+    pub fn from_frames(frames: Vec<RenderFrameData>) -> Self {
+        Self {
+            id: RenderId::next(),
+            frames,
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn size(&self, index: usize) -> (u32, u32) {
+        self.frames
+            .get(index)
+            .map(|f| (f.width, f.height))
+            .unwrap_or((0, 0))
+    }
+
+    pub fn as_bytes(&self, index: usize) -> Option<&[u8]> {
+        self.frames.get(index).map(|f| f.rgba.as_ref())
+    }
+
+    pub fn to_color_image(&self, index: usize) -> Option<egui::ColorImage> {
+        let frame = self.frames.get(index)?;
+        Some(egui::ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.rgba,
+        ))
+    }
+}
+
+/// Holds a single straight-RGBA8 pixel representation inside `base_render` (eliminating duplicate
+/// CPU copies and eliminating any RGBA<->BGRA channel swap overhead).
 #[derive(Clone)]
 pub struct LoadedImage {
     pub metadata: ImageMetadata,
     pub frame_delays_ms: Vec<u32>,
-    pub base_render: Arc<RenderImage>,
+    pub base_render: Arc<RenderFrames>,
     pub estimated_bytes: usize,
 }
 
@@ -46,75 +92,75 @@ impl LoadedImage {
         let metadata = decoded.metadata;
 
         let mut frame_delays_ms = Vec::with_capacity(decoded.frames.len());
-        let mut gpui_frames: SmallVec<[Frame; 1]> = SmallVec::with_capacity(decoded.frames.len());
+        let mut render_frames = Vec::with_capacity(decoded.frames.len());
 
-        // Move each decoded frame IN-PLACE into BGRA RenderImage (0 duplicate pixel copies!)
-        for mut frame in decoded.frames {
+        // Move each decoded frame straight into single-copy RGBA8 storage (zero duplicate copies!)
+        for frame in decoded.frames {
+            let (width, height) = frame.rgba.dimensions();
             frame_delays_ms.push(frame.delay_ms);
-            swap_rb_in_place(&mut frame.rgba);
-            let delay = Delay::from_numer_denom_ms(frame.delay_ms.max(16), 1);
-            gpui_frames.push(Frame::from_parts(frame.rgba, 0, 0, delay));
+            render_frames.push(RenderFrameData {
+                width,
+                height,
+                rgba: Arc::from(frame.rgba.into_raw()),
+                delay_ms: frame.delay_ms.max(16),
+            });
         }
 
         Ok(Self {
             metadata,
             frame_delays_ms,
-            base_render: Arc::new(RenderImage::new(gpui_frames)),
+            base_render: Arc::new(RenderFrames::from_frames(render_frames)),
             estimated_bytes,
         })
     }
 }
 
-/// Builds a transformed `RenderImage` directly from the BGRA frames stored in `base`.
-/// Rotation & flip operations are channel-order-agnostic, so no extra RGBA conversion is needed.
+/// Builds a transformed `RenderFrames` directly from the straight-RGBA8 frames in `base`.
 pub fn build_transformed_render(
-    base: &RenderImage,
+    base: &RenderFrames,
     delays_ms: &[u32],
     transform: TransformState,
-) -> Arc<RenderImage> {
+) -> Arc<RenderFrames> {
     let count = base.frame_count();
-    let mut gpui_frames: SmallVec<[Frame; 1]> = SmallVec::with_capacity(count);
+    let mut out_frames = Vec::with_capacity(count);
     for idx in 0..count {
-        let sz = base.size(idx);
-        let w = sz.width.0.max(0) as u32;
-        let h = sz.height.0.max(0) as u32;
+        let (w, h) = base.size(idx);
         let Some(bytes) = base.as_bytes(idx) else {
             continue;
         };
-        let Some(bgra) = RgbaImage::from_raw(w, h, bytes.to_vec()) else {
+        let Some(rgba) = RgbaImage::from_raw(w, h, bytes.to_vec()) else {
             continue;
         };
-        let transformed = apply_transform(&bgra, transform);
+        let transformed = apply_transform(&rgba, transform);
+        let (tw, th) = transformed.dimensions();
         let delay_ms = delays_ms.get(idx).copied().unwrap_or(100).max(16);
-        gpui_frames.push(Frame::from_parts(
-            transformed,
-            0,
-            0,
-            Delay::from_numer_denom_ms(delay_ms, 1),
-        ));
+        out_frames.push(RenderFrameData {
+            width: tw,
+            height: th,
+            rgba: Arc::from(transformed.into_raw()),
+            delay_ms,
+        });
     }
-    Arc::new(RenderImage::new(gpui_frames))
+    Arc::new(RenderFrames::from_frames(out_frames))
 }
 
 /// Extracts a single frame as straight RGBA bytes (on demand, e.g. for Windows clipboard copy),
 /// applying `transform` if non-identity.
 pub fn extract_frame_rgba(
-    base: &RenderImage,
+    base: &RenderFrames,
     frame_index: usize,
     transform: TransformState,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let idx = frame_index.min(base.frame_count().saturating_sub(1));
-    let sz = base.size(idx);
-    let w = sz.width.0.max(0) as u32;
-    let h = sz.height.0.max(0) as u32;
+    let (w, h) = base.size(idx);
     let bytes = base.as_bytes(idx)?;
     if transform.is_identity() {
-        Some((w, h, bgra_bytes_to_rgba(bytes)))
+        Some((w, h, bytes.to_vec()))
     } else {
-        let bgra = RgbaImage::from_raw(w, h, bytes.to_vec())?;
-        let transformed = apply_transform(&bgra, transform);
+        let rgba = RgbaImage::from_raw(w, h, bytes.to_vec())?;
+        let transformed = apply_transform(&rgba, transform);
         let (tw, th) = transformed.dimensions();
-        Some((tw, th, bgra_bytes_to_rgba(transformed.as_raw())))
+        Some((tw, th, transformed.into_raw()))
     }
 }
 
@@ -175,7 +221,7 @@ impl ImageCache {
     /// Inserts an image strictly respecting `max_bytes` and `max_entries`.
     /// Also removes any older cached version of the same path.
     /// If a single item exceeds `max_bytes`, it is NOT retained in cache.
-    pub fn insert(&mut self, key: LoadKey, item: LoadedImage) -> Vec<Arc<RenderImage>> {
+    pub fn insert(&mut self, key: LoadKey, item: LoadedImage) -> Vec<RenderId> {
         let mut evicted = self.remove_path(&key.path);
 
         // Strict single-entry budget enforcement: never retain an oversized entry in cache
@@ -191,7 +237,7 @@ impl ImageCache {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(old) = self.entries.remove(&oldest) {
                     self.total_bytes = self.total_bytes.saturating_sub(old.estimated_bytes);
-                    evicted.push(old.base_render);
+                    evicted.push(old.base_render.id);
                 }
             }
         }
@@ -202,7 +248,7 @@ impl ImageCache {
         evicted
     }
 
-    pub fn remove_path(&mut self, path: &Path) -> Vec<Arc<RenderImage>> {
+    pub fn remove_path(&mut self, path: &Path) -> Vec<RenderId> {
         let matching: Vec<LoadKey> = self
             .entries
             .keys()
@@ -214,20 +260,20 @@ impl ImageCache {
             self.order.retain(|k| k != &key);
             if let Some(old) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.estimated_bytes);
-                removed.push(old.base_render);
+                removed.push(old.base_render.id);
             }
         }
         removed
     }
 
-    /// Clears all cached entries (e.g. when entering standby) and returns their `RenderImage`
-    /// handles so GPUI can release GPU VRAM immediately.
-    pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
+    /// Clears all cached entries (e.g. when entering standby) and returns their `RenderId`s
+    /// so the GPU texture cache can immediately release VRAM.
+    pub fn clear(&mut self) -> Vec<RenderId> {
         self.order.clear();
         self.total_bytes = 0;
         self.entries
             .drain()
-            .map(|(_, item)| item.base_render)
+            .map(|(_, item)| item.base_render.id)
             .collect()
     }
 
@@ -261,7 +307,6 @@ mod tests {
         let side = ((bytes / 4) as f64).sqrt().ceil().max(1.0) as u32;
         let rgba = RgbaImage::new(side, side);
         let actual_bytes = rgba.as_raw().len();
-        let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(16, 1));
         LoadedImage {
             metadata: ImageMetadata {
                 path: PathBuf::from(name),
@@ -280,7 +325,12 @@ mod tests {
                 preview_note: None,
             },
             frame_delays_ms: vec![0],
-            base_render: Arc::new(RenderImage::new(smallvec::smallvec![frame])),
+            base_render: Arc::new(RenderFrames::from_frames(vec![RenderFrameData {
+                width: side,
+                height: side,
+                rgba: Arc::from(rgba.into_raw()),
+                delay_ms: 16,
+            }])),
             estimated_bytes: actual_bytes,
         }
     }

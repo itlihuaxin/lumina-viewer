@@ -1,497 +1,405 @@
-use gpui::prelude::FluentBuilder;
-use gpui::{
-    Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Point, Size, Styled, Window, canvas, div, fill, point, px, size,
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Layout, PointerButton, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use crate::ui::ImageViewer;
+use crate::ui::LuminaApp;
 use crate::ui::theme::ViewerPalette;
 
-pub fn render_canvas_layer(
-    viewer: &ImageViewer,
-    palette: &ViewerPalette,
-    cx: &mut Context<ImageViewer>,
-) -> impl IntoElement {
-    if let Some(error) = viewer.session.load_error.as_ref() {
-        return render_error_state(error.clone(), palette, cx).into_any_element();
+pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPalette) {
+    let rect = ui.max_rect();
+    app.update_canvas_rect(rect);
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, palette.canvas_bg);
+
+    if app.blank_for_standby {
+        return;
     }
 
-    if let Some(paint_err) = viewer.session.paint_error() {
-        return render_error_state(paint_err.to_string(), palette, cx).into_any_element();
+    if let Some(error) = app.session.load_error.clone() {
+        render_error_state(app, ui, rect, &error, palette);
+        return;
     }
 
-    if viewer.active_image.is_none() {
-        if viewer.blank_for_standby {
-            return div().size_full().into_any_element();
-        }
-        if viewer.session.is_loading {
-            return render_loading_state(palette).into_any_element();
-        }
-        return render_welcome_state(palette, cx).into_any_element();
+    if let Some(paint_err) = app.session.paint_error().map(str::to_string) {
+        render_error_state(app, ui, rect, &paint_err, palette);
+        return;
     }
 
-    let active = viewer.active_image.as_ref().unwrap();
-    let render_image = viewer
-        .active_render
-        .clone()
-        .unwrap_or_else(|| active.base_render.clone());
-    let frame_index = viewer
-        .current_frame
-        .min(render_image.frame_count().saturating_sub(1));
-    let has_alpha = active.metadata.has_alpha;
-    let show_checkerboard = viewer.show_checkerboard && has_alpha;
-    let (img_w, img_h) = viewer
-        .applied_transform()
-        .effective_dimensions(active.metadata.width, active.metadata.height);
-    let viewport = viewer.viewport;
-    let checker_a = palette.checker_a;
-    let checker_b = palette.checker_b;
-    let border_subtle = palette.border_subtle;
-    let info_panel_open = viewer.show_info_panel;
-    let paint_already_confirmed = viewer.session.is_paint_confirmed_for(render_image.id);
-    let entity_weak = cx.entity().downgrade();
-    let entity_weak_paint = entity_weak.clone();
-
-    div()
-        .id("image-canvas-container")
-        .size_full()
-        .relative()
-        .overflow_hidden()
-        .cursor(if viewer.is_dragging {
-            gpui::CursorStyle::ClosedHand
+    if app.active_image.is_none() {
+        if app.session.is_loading {
+            render_loading_state(ui, rect, palette);
         } else {
-            gpui::CursorStyle::OpenHand
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, event, window, cx| {
-                this.handle_canvas_mouse_down(event, window, cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Navigate(gpui::NavigationDirection::Back),
-            cx.listener(|this, _, window, cx| {
-                this.prev_image(window, cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Navigate(gpui::NavigationDirection::Forward),
-            cx.listener(|this, _, window, cx| {
-                this.next_image(window, cx);
-            }),
-        )
-        .on_mouse_move(cx.listener(|this, event, _window, cx| {
-            this.handle_canvas_mouse_move(event, cx);
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, _window, cx| {
-                this.handle_canvas_mouse_up(cx);
-            }),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(|this, _, _window, cx| {
-                this.handle_canvas_mouse_up(cx);
-            }),
-        )
-        .on_scroll(cx.listener(|this, event, _window, cx| {
-            this.handle_canvas_scroll(event, cx);
-        }))
-        .on_pinch(cx.listener(|this, event, _window, cx| {
-            this.handle_canvas_pinch(event, cx);
-        }))
-        .child(
-            canvas(
-                move |bounds: Bounds<Pixels>, _window: &mut Window, cx: &mut gpui::App| {
-                    let _ = entity_weak.update(cx, |this, _| {
-                        this.update_canvas_bounds(bounds);
-                    });
-                    bounds
-                },
-                move |bounds: Bounds<Pixels>,
-                      _prepaint: Bounds<Pixels>,
-                      window: &mut Window,
-                      cx: &mut gpui::App| {
-                    let view_w = f32::from(bounds.size.width);
-                    let view_h = f32::from(bounds.size.height);
-                    let right_inset = if info_panel_open { 326.0 } else { 0.0 };
-                    let effective_view_w = (view_w - right_inset).max(120.0);
+            render_welcome_state(app, ui, rect, palette);
+        }
+        return;
+    }
 
-                    let mut vp = viewport;
-                    vp.sync_fit_if_needed(img_w as f32, img_h as f32, effective_view_w, view_h);
+    // Reserve full-canvas interaction area for pan, wheel zoom, double-click, and back/forward mouse buttons.
+    let response = ui.allocate_rect(rect, Sense::click_and_drag());
 
-                    let draw_w = img_w as f32 * vp.zoom;
-                    let draw_h = img_h as f32 * vp.zoom;
-                    let center_x = f32::from(bounds.origin.x) + effective_view_w * 0.5 + vp.pan_x;
-                    let center_y = f32::from(bounds.origin.y) + view_h * 0.5 + vp.pan_y;
+    // Handle pointer interactions on canvas (only when not hovering floating menus)
+    if response.drag_started_by(PointerButton::Primary) {
+        app.is_dragging = true;
+    }
+    if response.dragged_by(PointerButton::Primary) {
+        let delta = response.drag_delta();
+        if delta.length_sq() > 0.0 {
+            app.viewport.pan_by(delta.x, delta.y);
+            app.bump_chrome_activity();
+        }
+    }
+    if response.drag_stopped_by(PointerButton::Primary) || !ui.input(|i| i.pointer.primary_down()) {
+        app.is_dragging = false;
+    }
+    if response.double_clicked_by(PointerButton::Primary) {
+        app.toggle_fit_actual();
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(if app.is_dragging {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
 
-                    let image_bounds = Bounds {
-                        origin: point(px(center_x - draw_w * 0.5), px(center_y - draw_h * 0.5)),
-                        size: size(px(draw_w), px(draw_h)),
-                    };
+        let (scroll_y, pinch_zoom, pointer_pos) = ui.input(|i| {
+            let sy = i.smooth_scroll_delta.y;
+            let zoom_delta = i.zoom_delta();
+            let pos = i.pointer.hover_pos();
+            (sy, zoom_delta, pos)
+        });
 
-                    let visible = bounds.intersect(&image_bounds);
-                    if f32::from(visible.size.width) <= 0.0 || f32::from(visible.size.height) <= 0.0
-                    {
-                        return;
-                    }
+        if (pinch_zoom - 1.0).abs() > 0.001 {
+            app.zoom_around_screen_pos(pinch_zoom, pointer_pos.unwrap_or(rect.center()));
+        } else if scroll_y.abs() > 0.01 {
+            let factor = (1.0 + scroll_y * 0.0016).clamp(0.75, 1.35);
+            app.zoom_around_screen_pos(factor, pointer_pos.unwrap_or(rect.center()));
+        }
 
-                    // Screen-space transparency checkerboard behind alpha-capable images
-                    if show_checkerboard {
-                        paint_checkerboard(window, visible, checker_a, checker_b);
-                    }
-
-                    let render_id = render_image.id;
-                    if let Err(err) = window.paint_image(
-                        bounds,
-                        image_bounds,
-                        Corners::default(),
-                        render_image,
-                        frame_index,
-                        false,
-                    ) {
-                        let entity_for_err = entity_weak_paint.clone();
-                        let msg = format!("GPU 纹理绘制失败（可能超出显存或纹理尺寸上限）：{err}");
-                        window.defer(cx, move |_window, cx| {
-                            let _ = entity_for_err.update(cx, |this, cx| {
-                                this.report_paint_error_once(render_id, msg, cx);
-                            });
-                        });
-                        return;
-                    }
-
-                    if !paint_already_confirmed {
-                        let entity_for_ok = entity_weak_paint.clone();
-                        window.defer(cx, move |_window, cx| {
-                            let _ = entity_for_ok.update(cx, |this, cx| {
-                                this.mark_paint_succeeded(render_id, cx);
-                            });
-                        });
-                    }
-
-                    // Subtle hairline border framing the image
-                    window.paint_quad(gpui::PaintQuad {
-                        bounds: visible,
-                        corner_radii: Corners::default(),
-                        background: gpui::transparent_black().into(),
-                        border_widths: gpui::Edges::all(px(1.0)),
-                        border_color: border_subtle,
-                        border_style: gpui::BorderStyle::Solid,
-                    });
-                },
+        // Mouse side buttons (Back / Forward) switch previous / next image
+        let (nav_back, nav_fwd) = ui.input(|i| {
+            (
+                i.pointer.button_pressed(PointerButton::Extra1),
+                i.pointer.button_pressed(PointerButton::Extra2),
             )
-            .size_full(),
-        )
-        .when(
-            viewer.show_loading_badge || viewer.transform_tracker.is_transforming,
-            |el| {
-                let status_text = if viewer.show_loading_badge {
-                    "正在加载下一张..."
-                } else {
-                    "正在旋转/翻转..."
-                };
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(58.0))
-                        .left(px(18.0))
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(999.0))
-                        .bg(palette.surface_panel)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .text_size(px(11.0))
-                        .text_color(palette.text_secondary)
-                        .child(status_text),
-                )
-            },
-        )
-        .into_any_element()
+        });
+        if nav_back {
+            app.prev_image(ui.ctx());
+        } else if nav_fwd {
+            app.next_image(ui.ctx());
+        }
+    }
+
+    // Resolve current frame texture (validating GPU max_texture_side and recording paint health)
+    let Some((render_id, tex_id, has_alpha, img_w, img_h)) =
+        app.ensure_active_frame_texture(ui.ctx())
+    else {
+        // ensure_active_frame_texture already recorded paint_error if GPU upload failed
+        if let Some(paint_err) = app.session.paint_error().map(str::to_string) {
+            render_error_state(app, ui, rect, &paint_err, palette);
+        }
+        return;
+    };
+
+    let right_inset = if app.show_info_panel { 326.0 } else { 0.0 };
+    let effective_view_w = (rect.width() - right_inset).max(120.0);
+    let view_h = rect.height().max(120.0);
+
+    let mut vp = app.viewport;
+    vp.sync_fit_if_needed(img_w as f32, img_h as f32, effective_view_w, view_h);
+    if app.viewport.fit_mode == crate::model::FitMode::FitToWindow {
+        app.viewport.zoom = vp.zoom;
+        app.viewport.pan_x = vp.pan_x;
+        app.viewport.pan_y = vp.pan_y;
+    }
+
+    let draw_w = img_w as f32 * vp.zoom;
+    let draw_h = img_h as f32 * vp.zoom;
+    let center_x = rect.left() + effective_view_w * 0.5 + vp.pan_x;
+    let center_y = rect.top() + view_h * 0.5 + vp.pan_y;
+
+    let image_rect = Rect::from_center_size(pos2(center_x, center_y), vec2(draw_w, draw_h));
+    let visible = rect.intersect(image_rect);
+
+    if visible.width() > 0.0 && visible.height() > 0.0 {
+        if app.show_checkerboard && has_alpha {
+            paint_checkerboard(&painter, visible, palette.checker_a, palette.checker_b);
+        }
+
+        painter.image(
+            tex_id,
+            image_rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        painter.rect_stroke(
+            visible,
+            0.0,
+            Stroke::new(1.0, palette.border_subtle),
+            StrokeKind::Inside,
+        );
+
+        // Confirm first successful GPU paint for this RenderId (R2-02 gate)
+        if !app.session.is_paint_confirmed_for(render_id) {
+            app.session.mark_paint_succeeded(render_id);
+        }
+    }
+
+    // Subtle status pill when loading >120ms or transforming in background
+    if app.show_loading_badge || app.transform_tracker.is_transforming {
+        let status_text = if app.show_loading_badge {
+            "正在加载下一张..."
+        } else {
+            "正在旋转/翻转..."
+        };
+        let badge_pos = pos2(rect.left() + 18.0, rect.top() + 58.0);
+        let galley = painter.layout_no_wrap(
+            status_text.to_string(),
+            FontId::proportional(11.5),
+            palette.text_secondary,
+        );
+        let badge_rect = Rect::from_min_size(badge_pos, galley.size() + vec2(22.0, 12.0));
+        painter.rect_filled(badge_rect, CornerRadius::same(14), palette.surface_panel);
+        painter.rect_stroke(
+            badge_rect,
+            CornerRadius::same(14),
+            Stroke::new(1.0, palette.border_subtle),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            badge_rect.min + vec2(11.0, 6.0),
+            galley,
+            palette.text_secondary,
+        );
+    }
 }
 
-fn paint_checkerboard(
-    window: &mut Window,
-    rect: Bounds<Pixels>,
-    color_a: gpui::Hsla,
-    color_b: gpui::Hsla,
-) {
-    // Paint solid base first, then alternating tiles (cuts quad count in half!)
-    window.paint_quad(fill(rect, color_a));
+fn paint_checkerboard(painter: &egui::Painter, rect: Rect, color_a: Color32, color_b: Color32) {
+    painter.rect_filled(rect, 0.0, color_a);
 
-    let x0 = f32::from(rect.origin.x);
-    let y0 = f32::from(rect.origin.y);
-    let w = f32::from(rect.size.width);
-    let h = f32::from(rect.size.height);
-
-    // Pick a comfortable tile size and ensure quad count remains modest even on 4K displays
+    let w = rect.width();
+    let h = rect.height();
     let mut tile = 16.0_f32;
-    while ((w / tile) * (h / tile) * 0.5) > 2200.0 {
+    while ((w / tile) * (h / tile) * 0.5) > 1800.0 {
         tile *= 1.5;
     }
 
     let cols = (w / tile).ceil() as i32;
     let rows = (h / tile).ceil() as i32;
-
     for r in 0..rows {
-        let ty = y0 + r as f32 * tile;
-        let th = (y0 + h - ty).min(tile);
+        let ty = rect.top() + r as f32 * tile;
+        let th = (rect.bottom() - ty).min(tile);
         if th <= 0.0 {
             continue;
         }
-        let start_col = if r % 2 == 0 { 0 } else { 1 };
-        let mut c = start_col;
+        let mut c = if r % 2 == 0 { 0 } else { 1 };
         while c < cols {
-            let tx = x0 + c as f32 * tile;
-            let tw = (x0 + w - tx).min(tile);
+            let tx = rect.left() + c as f32 * tile;
+            let tw = (rect.right() - tx).min(tile);
             if tw > 0.0 {
-                let tile_bounds = Bounds {
-                    origin: Point::new(px(tx), px(ty)),
-                    size: Size::new(px(tw), px(th)),
-                };
-                window.paint_quad(fill(tile_bounds, color_b));
+                painter.rect_filled(
+                    Rect::from_min_size(pos2(tx, ty), vec2(tw, th)),
+                    0.0,
+                    color_b,
+                );
             }
             c += 2;
         }
     }
 }
 
-fn render_welcome_state(
-    palette: &ViewerPalette,
-    cx: &mut Context<ImageViewer>,
-) -> impl IntoElement {
-    div()
-        .id("welcome-screen")
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .p(px(32.0))
-        .child(
-            div()
-                .w(px(520.0))
-                .p(px(32.0))
-                .rounded(px(20.0))
-                .bg(palette.surface_glass)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(18.0))
-                // App Emblem
-                .child(
-                    div()
-                        .w(px(64.0))
-                        .h(px(64.0))
-                        .rounded(px(18.0))
-                        .bg(palette.accent_soft)
-                        .border_1()
-                        .border_color(palette.accent)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(28.0))
-                        .text_color(palette.accent)
-                        .child("◆"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(22.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(palette.text_primary)
-                                .child("Lumina Image Viewer"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(palette.text_secondary)
-                                .child("将图片或文件夹拖拽到窗口中，或点击下方按钮快速浏览"),
-                        ),
-                )
-                // Primary action buttons
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .pt(px(4.0))
-                        .child(
-                            div()
-                                .id("welcome-open-file")
-                                .px(px(18.0))
-                                .py(px(10.0))
-                                .rounded(px(10.0))
-                                .bg(palette.accent)
-                                .cursor_pointer()
-                                .text_size(px(13.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(gpui::rgb(0x0B1120))
-                                .hover(|s| s.opacity(0.9))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.open_file_dialog(window, cx);
-                                    }),
-                                )
-                                .child("打开图片 (Ctrl+O)"),
-                        )
-                        .child(
-                            div()
-                                .id("welcome-open-folder")
-                                .px(px(18.0))
-                                .py(px(10.0))
-                                .rounded(px(10.0))
-                                .bg(palette.surface_hover)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .cursor_pointer()
-                                .text_size(px(13.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .hover(|s| s.bg(palette.surface_active).text_color(palette.accent))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.open_folder_dialog(window, cx);
-                                    }),
-                                )
-                                .child("打开文件夹"),
-                        ),
-                )
-                // Supported formats & shortcuts summary
-                .child(
-                    div()
-                        .w_full()
-                        .mt(px(6.0))
-                        .p(px(14.0))
-                        .rounded(px(12.0))
-                        .bg(palette.surface_hover)
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_muted)
-                                .child("支持格式：PNG · JPG · WebP(含动图) · GIF(动图) · SVG · BMP · ICO · TIFF · TGA · QOI · EXR"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(palette.text_secondary)
-                                .child("←/→ 翻页 · 滚轮缩放 · 拖拽平移 · R 旋转 · H/V 翻转 · I 信息面板 · F11 全屏 · Delete 移至回收站"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("welcome-default-apps")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .cursor_pointer()
-                        .text_size(px(12.0))
-                        .text_color(palette.accent)
-                        .hover(|s| s.bg(palette.accent_soft))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _window, cx| {
-                                this.open_default_apps(cx);
-                            }),
-                        )
-                        .child("打开 Windows 默认应用设置 →"),
-                ),
-        )
-}
-
-fn render_loading_state(palette: &ViewerPalette) -> impl IntoElement {
-    div()
-        .id("loading-screen")
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .px(px(20.0))
-                .py(px(12.0))
-                .rounded(px(12.0))
-                .bg(palette.surface_glass)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .text_size(px(13.0))
-                .text_color(palette.text_secondary)
-                .child("正在解码图片..."),
-        )
+fn render_loading_state(ui: &mut Ui, rect: Rect, palette: &ViewerPalette) {
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let box_rect = Rect::from_center_size(center, vec2(170.0, 44.0));
+    painter.rect_filled(box_rect, CornerRadius::same(12), palette.surface_panel);
+    painter.rect_stroke(
+        box_rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0, palette.border_subtle),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        "正在加载图片...",
+        FontId::proportional(13.0),
+        palette.text_secondary,
+    );
 }
 
 fn render_error_state(
-    error: String,
+    app: &mut LuminaApp,
+    ui: &mut Ui,
+    rect: Rect,
+    error: &str,
     palette: &ViewerPalette,
-    cx: &mut Context<ImageViewer>,
-) -> impl IntoElement {
-    div()
-        .id("error-screen")
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(px(24.0))
-        .child(
-            div()
-                .w(px(440.0))
-                .p(px(24.0))
-                .rounded(px(16.0))
-                .bg(palette.surface_glass)
-                .border_1()
-                .border_color(palette.danger)
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .text_size(px(16.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.danger)
-                        .child("无法显示此图片"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(palette.text_secondary)
-                        .child(error),
-                )
-                .child(
-                    div()
-                        .id("error-open-other")
-                        .mt(px(4.0))
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .rounded(px(9.0))
-                        .bg(palette.surface_hover)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .cursor_pointer()
-                        .text_size(px(12.0))
-                        .text_color(palette.text_primary)
-                        .hover(|s| s.bg(palette.surface_active).text_color(palette.accent))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_file_dialog(window, cx);
-                            }),
-                        )
-                        .child("选择其他图片"),
-                ),
+) {
+    let card_size = vec2(440.0, 196.0);
+    let card_rect = Rect::from_center_size(rect.center(), card_size);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(card_rect, CornerRadius::same(16), palette.surface_panel);
+    painter.rect_stroke(
+        card_rect,
+        CornerRadius::same(16),
+        Stroke::new(1.0, palette.border_subtle),
+        StrokeKind::Inside,
+    );
+
+    let inner = card_rect.shrink(24.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Center)),
+    );
+    child.add_space(6.0);
+    child.label(
+        RichText::new("无法打开此图片")
+            .size(16.0)
+            .strong()
+            .color(palette.danger),
+    );
+    child.add_space(8.0);
+    child.label(
+        RichText::new(error)
+            .size(12.5)
+            .color(palette.text_secondary),
+    );
+    child.add_space(18.0);
+    if styled_pill_button(&mut child, "选择其他图片", true, palette).clicked() {
+        app.open_file_dialog(ui.ctx());
+    }
+}
+
+fn render_welcome_state(app: &mut LuminaApp, ui: &mut Ui, rect: Rect, palette: &ViewerPalette) {
+    let card_size = vec2(500.0, 310.0);
+    let card_rect = Rect::from_center_size(rect.center(), card_size);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(card_rect, CornerRadius::same(20), palette.surface_panel);
+    painter.rect_stroke(
+        card_rect,
+        CornerRadius::same(20),
+        Stroke::new(1.0, palette.border_subtle),
+        StrokeKind::Inside,
+    );
+
+    let inner = card_rect.shrink(28.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Center)),
+    );
+
+    // Subtle glowing diamond badge
+    let (badge_rect, _) = child.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+    child
+        .painter()
+        .rect_filled(badge_rect, CornerRadius::same(14), palette.accent_soft);
+    child.painter().rect_stroke(
+        badge_rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, palette.accent),
+        StrokeKind::Inside,
+    );
+    child.painter().text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        "◆",
+        FontId::proportional(22.0),
+        palette.accent,
+    );
+
+    child.add_space(14.0);
+    child.label(
+        RichText::new("Lumina Image Viewer")
+            .size(21.0)
+            .strong()
+            .color(palette.text_primary),
+    );
+    child.add_space(6.0);
+    child.label(
+        RichText::new("Rust + egui 极速硬件加速看图器 · 拖拽任意图片或文件夹到此窗口")
+            .size(12.5)
+            .color(palette.text_secondary),
+    );
+    child.add_space(20.0);
+
+    child.horizontal(|ui| {
+        ui.add_space(68.0);
+        if styled_pill_button(ui, "打开图片 (Ctrl+O)", true, palette).clicked() {
+            app.open_file_dialog(ui.ctx());
+        }
+        ui.add_space(10.0);
+        if styled_pill_button(ui, "打开文件夹", false, palette).clicked() {
+            app.open_folder_dialog(ui.ctx());
+        }
+    });
+
+    child.add_space(20.0);
+    child.label(
+        RichText::new(
+            "支持 PNG · JPG · WebP(动图) · GIF · SVG · BMP · ICO · TIFF · TGA · QOI · HDR · EXR",
         )
+        .size(11.0)
+        .color(palette.text_muted),
+    );
+    child.add_space(6.0);
+    child.label(
+        RichText::new("←/→ 切换  ·  滚轮缩放  ·  R 旋转  ·  S 排序分组  ·  I 信息  ·  F11 全屏")
+            .size(11.0)
+            .color(palette.text_muted),
+    );
+}
+
+fn styled_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    primary: bool,
+    palette: &ViewerPalette,
+) -> egui::Response {
+    let desired = Vec2::new(if primary { 156.0 } else { 120.0 }, 36.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if primary {
+        if resp.hovered() {
+            palette.accent
+        } else {
+            palette.accent_soft
+        }
+    } else if resp.hovered() {
+        palette.surface_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let text_col = if primary && resp.hovered() {
+        Color32::from_rgb(10, 14, 20)
+    } else if primary {
+        palette.accent
+    } else {
+        palette.text_primary
+    };
+    let border = if primary {
+        palette.accent
+    } else {
+        palette.border_subtle
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        text_col,
+    );
+    resp
 }

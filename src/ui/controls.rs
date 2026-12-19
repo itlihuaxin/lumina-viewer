@@ -1,440 +1,427 @@
-use gpui::prelude::FluentBuilder;
-use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, Window, div, px,
+use egui::{
+    Align2, Area, Color32, CornerRadius, FontId, Id, Order, Rect, Sense, Stroke, StrokeKind, Ui,
+    Vec2, pos2, vec2,
 };
 
 use crate::model::FitMode;
-use crate::ui::ImageViewer;
+use crate::ui::LuminaApp;
 use crate::ui::theme::ViewerPalette;
 
-pub fn render_prev_nav_arrow(
-    palette: &ViewerPalette,
-    cx: &mut Context<ImageViewer>,
-) -> impl IntoElement {
-    div()
-        .id("nav-prev-edge")
-        .absolute()
-        .left(px(18.0))
-        .top_1_2()
-        .mt(px(-26.0))
-        .w(px(44.0))
-        .h(px(52.0))
-        .rounded(px(14.0))
-        .bg(palette.surface_glass)
-        .border_1()
-        .border_color(palette.border_subtle)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(20.0))
-        .text_color(palette.text_primary)
-        .hover(|s| s.bg(palette.surface_active).text_color(palette.accent))
-        .on_mouse_move(cx.listener(|this, _, _window, cx| {
-            this.mark_chrome_hovered(true, cx);
-        }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.prev_image(window, cx);
-            }),
-        )
-        .child("‹")
+/// Renders vertically centered translucent left/right edge navigation arrows (`‹` / `›`).
+pub fn render_side_nav_arrows(app: &mut LuminaApp, ctx: &egui::Context, palette: &ViewerPalette) {
+    if app.navigator.len() <= 1 || app.active_image.is_none() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let center_y = screen.center().y;
+    let right_offset = if app.show_info_panel { 340.0 } else { 18.0 };
+
+    // Left arrow: dead-center vertically on left edge
+    let left_rect = Rect::from_min_size(
+        pos2(screen.left() + 18.0, center_y - 26.0),
+        vec2(44.0, 52.0),
+    );
+    Area::new(Id::unique("nav-prev-edge"))
+        .order(Order::Foreground)
+        .fixed_pos(left_rect.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 52.0), Sense::click());
+            if resp.hovered() {
+                app.chrome_hovered = true;
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let bg = if resp.hovered() {
+                palette.surface_active
+            } else {
+                palette.surface_glass
+            };
+            let fg = if resp.hovered() {
+                palette.accent
+            } else {
+                palette.text_primary
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(14), bg);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(14),
+                Stroke::new(1.0, palette.border_subtle),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "‹",
+                FontId::proportional(22.0),
+                fg,
+            );
+            if resp.clicked() {
+                app.prev_image(ctx);
+            }
+        });
+
+    // Right arrow: dead-center vertically on right edge (shifts cleanly left of info drawer)
+    let right_rect = Rect::from_min_size(
+        pos2(screen.right() - right_offset - 44.0, center_y - 26.0),
+        vec2(44.0, 52.0),
+    );
+    Area::new(Id::unique("nav-next-edge"))
+        .order(Order::Foreground)
+        .fixed_pos(right_rect.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 52.0), Sense::click());
+            if resp.hovered() {
+                app.chrome_hovered = true;
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let bg = if resp.hovered() {
+                palette.surface_active
+            } else {
+                palette.surface_glass
+            };
+            let fg = if resp.hovered() {
+                palette.accent
+            } else {
+                palette.text_primary
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(14), bg);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(14),
+                Stroke::new(1.0, palette.border_subtle),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "›",
+                FontId::proportional(22.0),
+                fg,
+            );
+            if resp.clicked() {
+                app.next_image(ctx);
+            }
+        });
 }
 
-pub fn render_next_nav_arrow(
-    viewer: &ImageViewer,
-    palette: &ViewerPalette,
-    cx: &mut Context<ImageViewer>,
-) -> impl IntoElement {
-    let right_offset = if viewer.show_info_panel { 340.0 } else { 18.0 };
-
-    div()
-        .id("nav-next-edge")
-        .absolute()
-        .right(px(right_offset))
-        .top_1_2()
-        .mt(px(-26.0))
-        .w(px(44.0))
-        .h(px(52.0))
-        .rounded(px(14.0))
-        .bg(palette.surface_glass)
-        .border_1()
-        .border_color(palette.border_subtle)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(20.0))
-        .text_color(palette.text_primary)
-        .hover(|s| s.bg(palette.surface_active).text_color(palette.accent))
-        .on_mouse_move(cx.listener(|this, _, _window, cx| {
-            this.mark_chrome_hovered(true, cx);
-        }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.next_image(window, cx);
-            }),
-        )
-        .child("›")
-}
-
-pub fn render_bottom_dock(
-    viewer: &ImageViewer,
-    palette: &ViewerPalette,
-    cx: &mut Context<ImageViewer>,
-) -> impl IntoElement {
-    let Some(active) = viewer.active_image.as_ref() else {
-        return div().id("dock-hidden");
+/// Renders the floating translucent bottom control dock pill.
+pub fn render_bottom_dock(app: &mut LuminaApp, ctx: &egui::Context, palette: &ViewerPalette) {
+    let Some(active) = app.active_image.as_ref() else {
+        return;
     };
     let is_animated = active.metadata.is_animated;
-    let is_playing = viewer.animation_playing;
-    let zoom_label = format!("{}%", viewer.viewport.zoom_percent());
-    let is_fit = viewer.viewport.fit_mode == FitMode::FitToWindow;
-    let is_actual = viewer.viewport.fit_mode == FitMode::ActualSize;
-    let can_nav = viewer.navigator.len() > 1;
-    let checker_on = viewer.show_checkerboard;
-    let file_actions_enabled = viewer.actionable_displayed_path().is_some();
+    let is_playing = app.animation_playing;
+    let zoom_label = format!("{}%", app.viewport.zoom_percent());
+    let is_fit = app.viewport.fit_mode == FitMode::FitToWindow;
+    let is_actual = app.viewport.fit_mode == FitMode::ActualSize;
+    let can_nav = app.navigator.len() > 1;
+    let checker_on = app.show_checkerboard;
+    let file_actions_enabled = app.actionable_displayed_path().is_some();
 
-    div()
-        .id("bottom-dock-wrapper")
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom(px(18.0))
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .id("bottom-dock-pill")
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(16.0))
-                .bg(palette.surface_glass)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .on_mouse_move(cx.listener(|this, _, _window, cx| {
-                    this.mark_chrome_hovered(true, cx);
-                }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                // Navigation
-                .when(can_nav, |el| {
-                    el.child(dock_btn(
-                        "dock-prev",
-                        "◀",
+    let screen = ctx.content_rect();
+    let right_inset = if app.show_info_panel { 326.0 } else { 0.0 };
+    let center_x = screen.left() + (screen.width() - right_inset) * 0.5;
+    let dock_bottom_y = screen.bottom() - 18.0;
+
+    Area::new(Id::unique("bottom-dock-area"))
+        .order(Order::Foreground)
+        .anchor(
+            Align2::CENTER_BOTTOM,
+            vec2(center_x - screen.center().x, -18.0),
+        )
+        .show(ctx, |ui| {
+            let _ = dock_bottom_y;
+            let frame = egui::Frame::new()
+                .fill(palette.surface_glass)
+                .stroke(Stroke::new(1.0, palette.border_subtle))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(10, 6));
+
+            let frame_resp = frame.show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                ui.horizontal(|ui| {
+                    if can_nav {
+                        if dock_icon_btn(ui, "◀", false, false, true, "上一张 (←)", palette)
+                            .clicked()
+                        {
+                            app.prev_image(ctx);
+                        }
+                        if dock_icon_btn(ui, "▶", false, false, true, "下一张 (→)", palette)
+                            .clicked()
+                        {
+                            app.next_image(ctx);
+                        }
+                        dock_divider(ui, palette);
+                    }
+
+                    if dock_icon_btn(ui, "−", false, false, true, "缩小 (-)", palette).clicked()
+                    {
+                        app.zoom_step(false);
+                    }
+                    let (zrect, _) = ui.allocate_exact_size(vec2(50.0, 30.0), Sense::hover());
+                    ui.painter().text(
+                        zrect.center(),
+                        Align2::CENTER_CENTER,
+                        &zoom_label,
+                        FontId::proportional(12.0),
+                        palette.text_primary,
+                    );
+                    if dock_icon_btn(ui, "+", false, false, true, "放大 (+)", palette).clicked() {
+                        app.zoom_step(true);
+                    }
+                    if dock_text_btn(ui, "适应", is_fit, true, "适应窗口 (0 / F)", palette)
+                        .clicked()
+                    {
+                        app.fit_to_window();
+                    }
+                    if dock_text_btn(ui, "1:1", is_actual, true, "原始尺寸 (1)", palette).clicked()
+                    {
+                        app.set_actual_size();
+                    }
+
+                    dock_divider(ui, palette);
+
+                    if dock_icon_btn(
+                        ui,
+                        "↺",
                         false,
                         false,
+                        true,
+                        "逆时针旋转 90° (Shift+R)",
                         palette,
-                        cx.listener(|this, _, window, cx| {
-                            this.prev_image(window, cx);
-                        }),
-                    ))
-                    .child(dock_btn(
-                        "dock-next",
-                        "▶",
+                    )
+                    .clicked()
+                    {
+                        app.rotate_ccw(ctx);
+                    }
+                    if dock_icon_btn(ui, "↻", false, false, true, "顺时针旋转 90° (R)", palette)
+                        .clicked()
+                    {
+                        app.rotate_cw(ctx);
+                    }
+                    if dock_icon_btn(
+                        ui,
+                        "⇄",
+                        app.desired_transform().flip_h,
                         false,
-                        false,
+                        true,
+                        "水平翻转 (H)",
                         palette,
-                        cx.listener(|this, _, window, cx| {
-                            this.next_image(window, cx);
-                        }),
-                    ))
-                    .child(dock_divider(palette))
-                })
-                // Zoom Controls
-                .child(dock_btn(
-                    "dock-zoom-out",
-                    "−",
-                    false,
-                    false,
-                    palette,
-                    cx.listener(|this, _, _window, cx| {
-                        this.zoom_step(false, cx);
-                    }),
-                ))
-                .child(
-                    div()
-                        .id("dock-zoom-pill")
-                        .h(px(32.0))
-                        .min_w(px(58.0))
-                        .px(px(8.0))
-                        .rounded(px(9.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .hover(|s| s.bg(palette.surface_hover))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.toggle_fit_or_actual(window, cx);
-                            }),
-                        )
-                        .child(zoom_label),
-                )
-                .child(dock_btn(
-                    "dock-zoom-in",
-                    "+",
-                    false,
-                    false,
-                    palette,
-                    cx.listener(|this, _, _window, cx| {
-                        this.zoom_step(true, cx);
-                    }),
-                ))
-                .child(dock_text_btn(
-                    "dock-fit",
-                    "适应",
-                    is_fit,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        this.fit_to_window(window, cx);
-                    }),
-                ))
-                .child(dock_text_btn(
-                    "dock-100",
-                    "1:1",
-                    is_actual,
-                    palette,
-                    cx.listener(|this, _, _window, cx| {
-                        this.set_actual_size(cx);
-                    }),
-                ))
-                .child(dock_divider(palette))
-                // Transform Controls
-                .child(dock_btn(
-                    "dock-rot-ccw",
-                    "↺",
-                    false,
-                    false,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        this.rotate_ccw(window, cx);
-                    }),
-                ))
-                .child(dock_btn(
-                    "dock-rot-cw",
-                    "↻",
-                    false,
-                    false,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        this.rotate_cw(window, cx);
-                    }),
-                ))
-                .child(dock_btn(
-                    "dock-flip-h",
-                    "⇄",
-                    viewer.desired_transform().flip_h,
-                    false,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        this.flip_horizontal(window, cx);
-                    }),
-                ))
-                .child(dock_btn(
-                    "dock-flip-v",
-                    "⇅",
-                    viewer.desired_transform().flip_v,
-                    false,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        this.flip_vertical(window, cx);
-                    }),
-                ))
-                // Animation Play/Pause (only for animated GIF/WebP)
-                .when(is_animated, |el| {
-                    el.child(dock_divider(palette)).child(dock_btn(
-                        "dock-anim-play",
-                        if is_playing { "⏸" } else { "▶" },
-                        is_playing,
+                    )
+                    .clicked()
+                    {
+                        app.flip_horizontal(ctx);
+                    }
+                    if dock_icon_btn(
+                        ui,
+                        "⇅",
+                        app.desired_transform().flip_v,
                         false,
+                        true,
+                        "垂直翻转 (V)",
                         palette,
-                        cx.listener(|this, _, window, cx| {
-                            this.toggle_animation(window, cx);
-                        }),
-                    ))
-                })
-                .child(dock_divider(palette))
-                // Transparency Checkerboard toggle
-                .child(dock_btn(
-                    "dock-checker",
-                    "▦",
-                    checker_on,
-                    false,
-                    palette,
-                    cx.listener(|this, _, _window, cx| {
-                        this.toggle_checkerboard(cx);
-                    }),
-                ))
-                // Copy Image to Clipboard
-                .child(
-                    div()
-                        .when(!file_actions_enabled, |el| el.opacity(0.45))
-                        .child(dock_text_btn(
-                            "dock-copy",
-                            "复制",
-                            false,
-                            palette,
-                            cx.listener(|this, _, _window, cx| {
-                                this.copy_current_image(cx);
-                            }),
-                        )),
-                )
-                // Reveal in Explorer
-                .child(
-                    div()
-                        .when(!file_actions_enabled, |el| el.opacity(0.45))
-                        .child(dock_text_btn(
-                            "dock-explorer",
-                            "定位",
-                            false,
-                            palette,
-                            cx.listener(|this, _, _window, cx| {
-                                this.reveal_in_explorer(cx);
-                            }),
-                        )),
-                )
-                // Delete to Recycle Bin
-                .child(
-                    div()
-                        .when(!file_actions_enabled, |el| el.opacity(0.45))
-                        .child(dock_btn(
-                            "dock-delete",
-                            "🗑",
+                    )
+                    .clicked()
+                    {
+                        app.flip_vertical(ctx);
+                    }
+
+                    if is_animated {
+                        dock_divider(ui, palette);
+                        if dock_icon_btn(
+                            ui,
+                            if is_playing { "⏸" } else { "▶" },
+                            is_playing,
                             false,
                             true,
+                            "播放/暂停动图 (Space)",
                             palette,
-                            cx.listener(|this, _, window, cx| {
-                                this.delete_current_to_recycle_bin(false, window, cx);
-                            }),
-                        )),
-                ),
-        )
+                        )
+                        .clicked()
+                        {
+                            app.toggle_animation();
+                        }
+                    }
+
+                    dock_divider(ui, palette);
+
+                    if dock_icon_btn(ui, "▦", checker_on, false, true, "透明棋盘格 (T)", palette)
+                        .clicked()
+                    {
+                        app.toggle_checkerboard();
+                    }
+                    if dock_text_btn(
+                        ui,
+                        "复制",
+                        false,
+                        file_actions_enabled,
+                        "复制图片到剪贴板 (Ctrl+C)",
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        app.copy_current_image();
+                    }
+                    if dock_text_btn(
+                        ui,
+                        "定位",
+                        false,
+                        file_actions_enabled,
+                        "在资源管理器中定位 (Ctrl+E)",
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        app.reveal_in_explorer();
+                    }
+                    if dock_icon_btn(
+                        ui,
+                        "🗑",
+                        false,
+                        true,
+                        file_actions_enabled,
+                        "移至回收站 (Delete)",
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        app.delete_current_to_recycle_bin(false, ctx);
+                    }
+                });
+            });
+
+            if frame_resp.response.hovered() {
+                app.chrome_hovered = true;
+            }
+        });
 }
 
-pub fn render_toast(viewer: &ImageViewer, palette: &ViewerPalette) -> impl IntoElement {
-    let Some(msg) = viewer.toast_message.as_ref() else {
-        return div().id("toast-empty");
+pub fn render_toast(app: &LuminaApp, ctx: &egui::Context, palette: &ViewerPalette) {
+    let Some(msg) = app.toast_message.as_deref() else {
+        return;
     };
-
-    div()
-        .id("toast-wrapper")
-        .absolute()
-        .top(px(58.0))
-        .left_0()
-        .right_0()
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .px(px(14.0))
-                .py(px(7.0))
-                .rounded(px(999.0))
-                .bg(palette.surface_panel)
-                .border_1()
-                .border_color(palette.accent)
-                .text_size(px(12.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(palette.text_primary)
-                .child(msg.clone()),
-        )
+    Area::new(Id::unique("toast-overlay"))
+        .order(Order::Tooltip)
+        .anchor(Align2::CENTER_TOP, vec2(0.0, 56.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(palette.surface_panel)
+                .stroke(Stroke::new(1.0, palette.accent))
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    );
+                });
+        });
 }
 
-fn dock_divider(palette: &ViewerPalette) -> impl IntoElement {
-    div()
-        .w(px(1.0))
-        .h(px(18.0))
-        .mx(px(4.0))
-        .bg(palette.border_subtle)
+fn dock_divider(ui: &mut Ui, palette: &ViewerPalette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 30.0), Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [pos2(x, rect.top() + 6.0), pos2(x, rect.bottom() - 6.0)],
+        Stroke::new(1.0, palette.border_subtle),
+    );
 }
 
-fn dock_btn(
-    id: &'static str,
-    symbol: &'static str,
+fn dock_icon_btn(
+    ui: &mut Ui,
+    symbol: &str,
     active: bool,
     danger: bool,
+    enabled: bool,
+    tooltip: &str,
     palette: &ViewerPalette,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = if danger {
-        palette.danger_hover
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
     } else {
-        palette.surface_hover
+        Sense::hover()
     };
-    let hover_fg = if danger {
-        gpui::white()
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if !enabled {
+        Color32::TRANSPARENT
+    } else if active {
+        palette.surface_active
+    } else if resp.hovered() {
+        if danger {
+            palette.danger_hover
+        } else {
+            palette.surface_hover
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        palette.text_muted
+    } else if active {
+        palette.accent
+    } else if danger && resp.hovered() {
+        Color32::WHITE
+    } else if danger {
+        palette.danger
     } else {
         palette.text_primary
     };
-
-    div()
-        .id(id)
-        .w(px(34.0))
-        .h(px(32.0))
-        .rounded(px(9.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(14.0))
-        .bg(if active {
-            palette.surface_active
-        } else {
-            gpui::transparent_black()
-        })
-        .text_color(if active {
-            palette.accent
-        } else if danger {
-            palette.danger
-        } else {
-            palette.text_secondary
-        })
-        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(symbol)
+    ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        symbol,
+        FontId::proportional(14.0),
+        fg,
+    );
+    resp.on_hover_text(tooltip)
 }
 
 fn dock_text_btn(
-    id: &'static str,
-    label: &'static str,
+    ui: &mut Ui,
+    text: &str,
     active: bool,
+    enabled: bool,
+    tooltip: &str,
     palette: &ViewerPalette,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .h(px(32.0))
-        .px(px(10.0))
-        .rounded(px(9.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.0))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .bg(if active {
-            palette.surface_active
-        } else {
-            gpui::transparent_black()
-        })
-        .text_color(if active {
-            palette.accent
-        } else {
-            palette.text_secondary
-        })
-        .hover(|s| s.bg(palette.surface_hover).text_color(palette.text_primary))
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(label)
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let width = (text.chars().count() as f32 * 13.0 + 18.0).max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if !enabled {
+        Color32::TRANSPARENT
+    } else if active {
+        palette.surface_active
+    } else if resp.hovered() {
+        palette.surface_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        palette.text_muted
+    } else if active {
+        palette.accent
+    } else {
+        palette.text_primary
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(12.0),
+        fg,
+    );
+    resp.on_hover_text(tooltip)
 }

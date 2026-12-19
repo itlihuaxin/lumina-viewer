@@ -4,42 +4,45 @@ pub mod info_panel;
 pub mod theme;
 pub mod titlebar;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use gpui::prelude::FluentBuilder;
-use gpui::{
-    Bounds, Context, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseDownEvent, MouseMoveEvent, ParentElement, PinchEvent, Pixels, Point, Render,
-    RenderImage, ScrollDelta, ScrollEvent, Styled, Task, Window, div,
+use egui::{
+    Event, Key, Pos2, Rect, TextureFilter, TextureHandle, TextureId, TextureOptions,
+    ViewportCommand,
 };
 
 use crate::config::AppConfig;
 use crate::folder::{
     FolderNavigator, SortDirection, SortField, SortOptions, paths_equal, strip_verbatim_prefix,
 };
-use crate::image_engine::budget::{DecodeRole, InflightBudget};
+use crate::image_engine::budget::{AcquirePermitFuture, BudgetPermit, DecodeRole, InflightBudget};
 use crate::image_engine::decode::estimate_decoded_frame_bytes;
 use crate::image_engine::loader::{
-    AcquireJob, LoadCoordinator, LoadKey, run_foreground_job, run_prefetched_probe_and_decode,
+    AcquireJob, LoadCoordinator, LoadKey, SharedJobHandle, block_on_simple, run_foreground_job,
+    run_prefetched_probe_and_decode,
 };
 use crate::image_engine::{
-    ImageCache, LoadedImage, PREFETCH_BUDGET_SKIP_PREFIX, build_transformed_render,
+    ImageCache, LoadedImage, PREFETCH_BUDGET_SKIP_PREFIX, RenderFrames, build_transformed_render,
     extract_frame_rgba,
 };
-use crate::model::session::{DeleteBlockReason, DeleteError, DisplaySession, TransformTracker};
+use crate::model::session::{
+    DeleteBlockReason, DeleteError, DisplaySession, RenderId, TransformTicket, TransformTracker,
+};
 use crate::model::{FitMode, ThemeMode, TransformState, ViewportState};
 use crate::ui::canvas::render_canvas_layer;
-use crate::ui::controls::{
-    render_bottom_dock, render_next_nav_arrow, render_prev_nav_arrow, render_toast,
-};
+use crate::ui::controls::{render_bottom_dock, render_side_nav_arrows, render_toast};
 use crate::ui::info_panel::render_info_panel;
-use crate::ui::theme::ViewerPalette;
-use crate::ui::titlebar::{render_sort_menu, render_titlebar};
+use crate::ui::theme::{ViewerPalette, apply_egui_theme};
+use crate::ui::titlebar::{handle_borderless_window_resize, render_sort_menu, render_titlebar};
 use crate::windows_integration::tray::TrayHandle;
 use crate::windows_integration::{self, AsyncReceiver, AsyncSender, IpcCommand};
 
@@ -51,24 +54,127 @@ pub struct StartupPreload {
     pub nav_rx: AsyncReceiver<FolderNavigator>,
 }
 
-pub struct ImageViewer {
-    focus_handle: FocusHandle,
+enum BgEvent {
+    DirScanDone {
+        scan_gen: u64,
+        nav: FolderNavigator,
+        first_target: Option<PathBuf>,
+        from_directory_open: bool,
+    },
+    PromotedRetryEstimate {
+        generation: u64,
+        path: PathBuf,
+        key: LoadKey,
+        estimated_bytes: usize,
+    },
+    PromotedRetryDecoded {
+        generation: u64,
+        path: PathBuf,
+        key: LoadKey,
+        result: Result<LoadedImage, String>,
+    },
+    PrefetchDone {
+        path: PathBuf,
+        epoch: u64,
+        outcome: Option<(LoadKey, Result<LoadedImage, String>)>,
+    },
+    TransformDone {
+        ticket: TransformTicket,
+        render: Arc<RenderFrames>,
+    },
+    DialogPicked(PathBuf),
+}
+
+enum ActiveLoadWait {
+    Preload {
+        generation: u64,
+        path: PathBuf,
+        key: LoadKey,
+        rx: AsyncReceiver<Result<LoadedImage, String>>,
+    },
+    SharedJob {
+        generation: u64,
+        path: PathBuf,
+        key: LoadKey,
+        handle: SharedJobHandle<LoadedImage>,
+        joined_prefetch: bool,
+    },
+    PromotedRetryWaitPermit {
+        generation: u64,
+        path: PathBuf,
+        key: LoadKey,
+        permit_fut: AcquirePermitFuture,
+    },
+    PromotedRetryDecoding {
+        generation: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StandbyPhase {
+    Visible,
+    /// Cloaked immediately on close; next `ui()` paints a pure blank frame into OpenGL swapchain.
+    HidingBlankFrame,
+    /// Blank frame has been painted & swapped; next `logic()` hides the window and uncloaks.
+    HidingAfterSwap,
+    /// Window is hidden in system tray standby (`Visible(false)`).
+    Hidden,
+    /// Waking up (from hidden, minimized, or background): waiting for decode before revealing.
+    WakingDecodeWait {
+        was_hidden: bool,
+        started: Instant,
+    },
+    /// New image is ready; window is cloaked while OpenGL paints & swaps `target_rev`.
+    WakingPaintCloaked {
+        target_rev: u64,
+        painted_once: bool,
+        started: Instant,
+    },
+}
+
+fn egui_repaint_waker(ctx: egui::Context) -> Waker {
+    fn wake_arc(data: *const ()) {
+        let arc = unsafe { Arc::from_raw(data as *const egui::Context) };
+        arc.request_repaint();
+    }
+    fn wake_ref(data: *const ()) {
+        let arc = unsafe { Arc::from_raw(data as *const egui::Context) };
+        arc.request_repaint();
+        std::mem::forget(arc);
+    }
+    fn clone_arc(data: *const ()) -> RawWaker {
+        let arc = unsafe { Arc::from_raw(data as *const egui::Context) };
+        let cloned = arc.clone();
+        std::mem::forget(arc);
+        RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+    }
+    fn drop_arc(data: *const ()) {
+        unsafe { drop(Arc::from_raw(data as *const egui::Context)) };
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_arc, wake_arc, wake_ref, drop_arc);
+    let arc = Arc::new(ctx);
+    unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(arc) as *const (), &VTABLE)) }
+}
+
+pub struct LuminaApp {
     config: AppConfig,
 
     pub navigator: FolderNavigator,
     cache: ImageCache,
     inflight_budget: InflightBudget,
     loader: LoadCoordinator<LoadedImage>,
-    prefetch_tasks: HashMap<PathBuf, Task<()>>,
+    inflight_prefetch_paths: HashSet<PathBuf>,
 
     pub active_image: Option<LoadedImage>,
-    pub active_render: Option<Arc<RenderImage>>,
-    transformed_render: Option<Arc<RenderImage>>,
+    pub active_render: Option<Arc<RenderFrames>>,
+    transformed_render: Option<Arc<RenderFrames>>,
+    gpu_textures: HashMap<(RenderId, usize), TextureHandle>,
 
     pub transform_tracker: TransformTracker,
     pub viewport: ViewportState,
     pub current_frame: usize,
     pub animation_playing: bool,
+    last_frame_advance: Instant,
 
     pub theme_mode: ThemeMode,
     pub show_checkerboard: bool,
@@ -77,67 +183,71 @@ pub struct ImageViewer {
     pub fast_standby: bool,
 
     hwnd: Option<isize>,
-    is_hidden: bool,
+    standby: StandbyPhase,
     pub blank_for_standby: bool,
-    pending_reveal: bool,
     visual_revision: u64,
-    rendered_revision: Arc<AtomicU64>,
-    window_vis_seq: u64,
+    rendered_revision: u64,
     force_quit: bool,
+
     ipc_tx: Option<AsyncSender<IpcCommand>>,
+    ipc_rx: Option<AsyncReceiver<IpcCommand>>,
     tray_handle: Option<TrayHandle>,
+
+    bg_tx: Sender<BgEvent>,
+    bg_rx: Receiver<BgEvent>,
+    active_load: Option<ActiveLoadWait>,
+    preload_nav_rx: Option<(u64, AsyncReceiver<FolderNavigator>)>,
 
     pub session: DisplaySession,
     pub show_loading_badge: bool,
+    load_started_at: Option<Instant>,
     pub toast_message: Option<String>,
+    toast_expires_at: Option<Instant>,
 
     pub is_dragging: bool,
-    drag_last_pos: Option<Point<Pixels>>,
-    canvas_bounds: Bounds<Pixels>,
+    canvas_rect: Rect,
 
     pub chrome_visible: bool,
-    chrome_hovered: bool,
-
+    pub chrome_hovered: bool,
+    last_chrome_activity: Instant,
+    last_pointer_pos: Option<Pos2>,
     dir_scan_generation: u64,
-    dir_scan_task: Option<Task<()>>,
-    load_task: Option<Task<()>>,
-    loading_badge_task: Option<Task<()>>,
-    transform_task: Option<Task<()>>,
-    animation_task: Option<Task<()>>,
-    idle_task: Option<Task<()>>,
-    toast_task: Option<Task<()>>,
-    reveal_fallback_task: Option<Task<()>>,
-    window_vis_task: Option<Task<()>>,
-    _ipc_task: Option<Task<()>>,
+    last_window_size: (f32, f32),
 }
 
-impl Focusable for ImageViewer {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl ImageViewer {
+impl LuminaApp {
     pub fn new(
+        cc: &eframe::CreationContext<'_>,
         initial_path: Option<PathBuf>,
         preload: Option<StartupPreload>,
         inflight_budget: InflightBudget,
         ipc_channel: Option<(AsyncSender<IpcCommand>, AsyncReceiver<IpcCommand>)>,
         config: AppConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
-
-        let hwnd = windows_integration::extract_win32_hwnd(window);
+        let hwnd = windows_integration::extract_win32_hwnd(cc);
         let theme_mode = config.theme_mode();
+        apply_egui_theme(&cc.egui_ctx, theme_mode);
+        if let Some(h) = hwnd {
+            windows_integration::apply_win11_window_style(h, theme_mode == ThemeMode::Dark);
+        }
+
         let show_checkerboard = config.show_checkerboard;
         let show_info_panel = config.show_info_panel;
         let fast_standby = config.fast_standby;
+        let init_size = (config.window_width, config.window_height);
 
         let (ipc_tx, ipc_rx) = match ipc_channel {
-            Some((tx, rx)) => (Some(tx), Some(rx)),
+            Some((tx, rx)) => {
+                let ctx_wake = cc.egui_ctx.clone();
+                let wake_hwnd = hwnd;
+                rx.set_on_send(Arc::new(move || {
+                    if let Some(h) = wake_hwnd {
+                        windows_integration::wake_hidden_window_cloaked_async(h);
+                    }
+                    ctx_wake.request_repaint();
+                }));
+                (Some(tx), Some(rx))
+            }
             None => (None, None),
         };
         let tray_handle = if fast_standby {
@@ -146,76 +256,69 @@ impl ImageViewer {
             None
         };
 
-        let mut viewer = Self {
-            focus_handle,
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let now = Instant::now();
+
+        let mut app = Self {
             config,
             navigator: FolderNavigator::default(),
             cache: ImageCache::default(),
             inflight_budget,
             loader: LoadCoordinator::default(),
-            prefetch_tasks: HashMap::new(),
+            inflight_prefetch_paths: HashSet::new(),
             active_image: None,
             active_render: None,
             transformed_render: None,
+            gpu_textures: HashMap::new(),
             transform_tracker: TransformTracker::default(),
             viewport: ViewportState::default(),
             current_frame: 0,
             animation_playing: true,
+            last_frame_advance: now,
             theme_mode,
             show_checkerboard,
             show_info_panel,
             show_sort_menu: false,
             fast_standby,
             hwnd,
-            is_hidden: false,
+            standby: StandbyPhase::Visible,
             blank_for_standby: false,
-            pending_reveal: false,
             visual_revision: 0,
-            rendered_revision: Arc::new(AtomicU64::new(0)),
-            window_vis_seq: 0,
+            rendered_revision: 0,
             force_quit: false,
             ipc_tx,
+            ipc_rx,
             tray_handle,
+            bg_tx,
+            bg_rx,
+            active_load: None,
+            preload_nav_rx: None,
             session: DisplaySession::default(),
             show_loading_badge: false,
+            load_started_at: None,
             toast_message: None,
+            toast_expires_at: None,
             is_dragging: false,
-            drag_last_pos: None,
-            canvas_bounds: Bounds::default(),
+            canvas_rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(init_size.0, init_size.1)),
             chrome_visible: true,
             chrome_hovered: false,
+            last_chrome_activity: now,
+            last_pointer_pos: None,
             dir_scan_generation: 0,
-            dir_scan_task: None,
-            load_task: None,
-            loading_badge_task: None,
-            transform_task: None,
-            animation_task: None,
-            idle_task: None,
-            toast_task: None,
-            reveal_fallback_task: None,
-            window_vis_task: None,
-            _ipc_task: None,
+            last_window_size: init_size,
         };
 
-        if let Some(rx) = ipc_rx {
-            viewer.start_ipc_listener(rx, window, cx);
-        }
-
         if let Some(pre) = preload {
-            viewer.attach_startup_preload(pre, window, cx);
+            app.attach_startup_preload(pre, &cc.egui_ctx);
         } else if let Some(path) = initial_path {
-            viewer.open_path(&path, window, cx);
+            app.open_path(&path, &cc.egui_ctx);
         }
 
-        viewer
+        crate::startup_prof::mark("after_lumina_app_new");
+        app
     }
 
-    fn attach_startup_preload(
-        &mut self,
-        preload: StartupPreload,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn attach_startup_preload(&mut self, preload: StartupPreload, ctx: &egui::Context) {
         let path = preload.path;
         let key = preload.key;
         let parent_dir = path.parent().map(Path::to_path_buf);
@@ -233,85 +336,549 @@ impl ImageViewer {
         let _ = self.loader.set_directory(parent_dir.as_deref());
 
         let generation = self.session.begin_load(path.clone());
+        self.load_started_at = Some(Instant::now());
 
         if let Some(decode_result) = preload.decoded_rx.try_recv() {
             crate::startup_prof::mark("preload_decode_ready_frame1");
-            match decode_result {
-                Ok(loaded) => {
-                    let evicted = self.cache.insert(key, loaded.clone());
-                    for old in evicted {
-                        cx.drop_image(old, Some(window));
-                    }
-                    if self
-                        .session
-                        .finish_load_ok(generation, path.clone(), loaded.base_render.id)
-                    {
-                        self.apply_loaded_image(loaded, window, cx);
-                    }
-                }
-                Err(err) => {
-                    let _ = self.session.finish_load_err(generation, err);
-                }
-            }
+            self.finish_foreground_decode_result(generation, path, key, decode_result, ctx);
         } else {
-            let decoded_rx = preload.decoded_rx;
-            let path_for_task = path.clone();
-            self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
-                let Some(decode_result) = decoded_rx.recv().await else {
-                    return;
-                };
-                let _ = this.update_in(cx, |viewer, window, cx| {
-                    if viewer.session.load_generation != generation {
-                        return;
-                    }
-                    match decode_result {
-                        Ok(loaded) => {
-                            let evicted = viewer.cache.insert(key, loaded.clone());
-                            for old in evicted {
-                                let keep = viewer
-                                    .active_render
-                                    .as_ref()
-                                    .is_some_and(|cur| cur.id == old.id);
-                                if !keep {
-                                    cx.drop_image(old, Some(window));
-                                }
-                            }
-                            if viewer.session.finish_load_ok(
-                                generation,
-                                path_for_task,
-                                loaded.base_render.id,
-                            ) {
-                                viewer.apply_loaded_image(loaded, window, cx);
-                                viewer.schedule_prefetch(window, cx);
-                            }
-                        }
-                        Err(err) => {
-                            if viewer.session.finish_load_err(generation, err) {
-                                viewer.active_image = None;
-                                viewer.active_render = None;
-                                cx.notify();
-                            }
-                        }
-                    }
-                });
-            }));
+            let ctx_wake = ctx.clone();
+            preload
+                .decoded_rx
+                .set_on_send(Arc::new(move || ctx_wake.request_repaint()));
+            self.active_load = Some(ActiveLoadWait::Preload {
+                generation,
+                path,
+                key,
+                rx: preload.decoded_rx,
+            });
         }
 
         self.dir_scan_generation = self.dir_scan_generation.wrapping_add(1);
         let scan_gen = self.dir_scan_generation;
         if let Some(nav) = preload.nav_rx.try_recv() {
             crate::startup_prof::mark("preload_dir_ready_frame1");
-            self.apply_async_navigator(nav, scan_gen, window, cx);
+            self.apply_async_navigator(nav, scan_gen, ctx);
         } else {
-            let nav_rx = preload.nav_rx;
-            self.dir_scan_task = Some(cx.spawn_in(window, async move |this, cx| {
-                let Some(nav) = nav_rx.recv().await else {
-                    return;
-                };
-                let _ = this.update_in(cx, |viewer, window, cx| {
-                    viewer.apply_async_navigator(nav, scan_gen, window, cx);
+            let ctx_wake = ctx.clone();
+            preload
+                .nav_rx
+                .set_on_send(Arc::new(move || ctx_wake.request_repaint()));
+            self.preload_nav_rx = Some((scan_gen, preload.nav_rx));
+        }
+    }
+
+    fn bump_visual_revision(&mut self) -> u64 {
+        self.visual_revision = self.visual_revision.wrapping_add(1).max(1);
+        self.visual_revision
+    }
+
+    fn drop_gpu_textures_for(&mut self, render_id: RenderId) {
+        self.gpu_textures.retain(|(id, _), _| *id != render_id);
+    }
+
+    fn drop_evicted_textures(&mut self, evicted: Vec<RenderId>) {
+        let active_id = self.active_render.as_ref().map(|r| r.id);
+        for id in evicted {
+            if Some(id) != active_id {
+                self.drop_gpu_textures_for(id);
+            }
+        }
+    }
+
+    pub fn desired_transform(&self) -> TransformState {
+        self.transform_tracker.desired
+    }
+
+    pub fn applied_transform(&self) -> TransformState {
+        self.transform_tracker.applied
+    }
+
+    pub fn actionable_displayed_path(&self) -> Option<&Path> {
+        if self.active_image.is_none() {
+            return None;
+        }
+        self.session
+            .actionable_displayed_path(self.navigator.current().map(PathBuf::as_path))
+    }
+
+    pub fn update_canvas_rect(&mut self, rect: Rect) {
+        if (rect.width() - self.canvas_rect.width()).abs() > 0.5
+            || (rect.height() - self.canvas_rect.height()).abs() > 0.5
+        {
+            self.canvas_rect = rect;
+            if self.viewport.fit_mode == FitMode::FitToWindow {
+                if let Some(active) = self.active_image.as_ref() {
+                    let (ew, eh) = self
+                        .applied_transform()
+                        .effective_dimensions(active.metadata.width, active.metadata.height);
+                    self.sync_fit_for_dimensions(ew, eh);
+                }
+            }
+        } else {
+            self.canvas_rect = rect;
+        }
+    }
+
+    fn effective_canvas_size(&self) -> (f32, f32) {
+        let w = self.canvas_rect.width().max(200.0);
+        let h = self.canvas_rect.height().max(200.0);
+        let right_inset = if self.show_info_panel { 326.0 } else { 0.0 };
+        ((w - right_inset).max(120.0), h)
+    }
+
+    fn sync_fit_for_dimensions(&mut self, img_w: u32, img_h: u32) {
+        if self.canvas_rect.width() > 10.0 && self.canvas_rect.height() > 10.0 {
+            let (vw, vh) = self.effective_canvas_size();
+            self.viewport.set_fit(img_w as f32, img_h as f32, vw, vh);
+        } else {
+            self.viewport.fit_mode = FitMode::FitToWindow;
+            self.viewport.pan_x = 0.0;
+            self.viewport.pan_y = 0.0;
+        }
+    }
+
+    /// Ensures the current frame of `active_render` is uploaded to OpenGL GPU memory,
+    /// strictly enforcing `max_texture_side` and recording R2-02 paint failure on error.
+    pub fn ensure_active_frame_texture(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(RenderId, TextureId, bool, u32, u32)> {
+        let active = self.active_image.as_ref()?;
+        let render = self
+            .active_render
+            .clone()
+            .unwrap_or_else(|| active.base_render.clone());
+        let has_alpha = active.metadata.has_alpha;
+        let (eff_w, eff_h) = self
+            .applied_transform()
+            .effective_dimensions(active.metadata.width, active.metadata.height);
+        let frame_idx = self
+            .current_frame
+            .min(render.frame_count().saturating_sub(1));
+        let key = (render.id, frame_idx);
+
+        if let Some(handle) = self.gpu_textures.get(&key) {
+            return Some((render.id, handle.id(), has_alpha, eff_w, eff_h));
+        }
+
+        let (fw, fh) = render.size(frame_idx);
+        let max_side = ctx.input(|i| i.max_texture_side).max(2048);
+        if fw == 0 || fh == 0 || fw as usize > max_side || fh as usize > max_side {
+            let msg =
+                format!("GPU 纹理尺寸超出显卡限制（{fw} × {fh} px > OpenGL 上限 {max_side} px）");
+            self.session.mark_paint_failed(render.id, msg);
+            return None;
+        }
+
+        let Some(color_img) = render.to_color_image(frame_idx) else {
+            self.session
+                .mark_paint_failed(render.id, "无法构建 GPU 纹理图像数据".to_string());
+            return None;
+        };
+
+        let tex_opts = TextureOptions {
+            magnification: TextureFilter::Linear,
+            minification: TextureFilter::Linear,
+            ..Default::default()
+        };
+        let handle = ctx.load_texture(
+            format!("lumina_{}_{}", render.id.0, frame_idx),
+            color_img,
+            tex_opts,
+        );
+        let tex_id = handle.id();
+        self.gpu_textures.insert(key, handle);
+        Some((render.id, tex_id, has_alpha, eff_w, eff_h))
+    }
+
+    // ---- Standby Hide & Zero-Stale-Frame Warm Wake ----
+
+    pub fn request_close_or_hide(&mut self, ctx: &egui::Context) {
+        if self.force_quit || !self.fast_standby || self.hwnd.is_none() || self.ipc_tx.is_none() {
+            if let Some(hwnd) = self.hwnd {
+                windows_integration::set_window_cloaked(hwnd, false);
+            }
+            self.tray_handle = None;
+            self.save_window_size_if_valid();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if is_fs {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        self.save_window_size_if_valid();
+
+        // Cloak immediately (<1ms vanish), clear all RAM/VRAM images, render 1 blank OpenGL frame
+        // to wipe previous pixels from swapchain, then SW_HIDE + uncloak.
+        if let Some(hwnd) = self.hwnd {
+            windows_integration::set_window_cloaked(hwnd, true);
+        }
+        self.dir_scan_generation = self.dir_scan_generation.wrapping_add(1);
+        self.preload_nav_rx = None;
+        self.show_sort_menu = false;
+        self.show_loading_badge = false;
+        self.load_started_at = None;
+        self.blank_for_standby = true;
+        self.clear_active_view();
+        let evicted = self.cache.clear();
+        self.drop_evicted_textures(evicted);
+        self.gpu_textures.clear();
+        ctx.send_viewport_cmd(ViewportCommand::Title("Lumina Image Viewer".to_string()));
+        self.bump_visual_revision();
+        self.standby = StandbyPhase::HidingBlankFrame;
+        ctx.request_repaint();
+    }
+
+    pub fn quit_completely(&mut self, ctx: &egui::Context) {
+        self.force_quit = true;
+        self.save_window_size_if_valid();
+        if !self.blank_for_standby && self.standby == StandbyPhase::Visible {
+            if let Some(hwnd) = self.hwnd {
+                windows_integration::set_window_cloaked(hwnd, false);
+            }
+        }
+        self.tray_handle = None;
+        self.clear_active_view();
+        let _ = self.cache.clear();
+        self.gpu_textures.clear();
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    fn begin_cloaked_reveal(&mut self, was_hidden: bool, target_rev: u64, ctx: &egui::Context) {
+        let is_vis = self
+            .hwnd
+            .is_some_and(windows_integration::is_window_visible_hwnd);
+        let is_min = self.hwnd.is_some_and(windows_integration::is_iconic_hwnd);
+        if was_hidden || !is_vis || is_min {
+            if let Some(hwnd) = self.hwnd {
+                windows_integration::set_window_cloaked(hwnd, true);
+                if !is_vis || is_min {
+                    windows_integration::show_window_hwnd_no_activate(hwnd);
+                }
+            }
+            if is_min {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            }
+        }
+        self.standby = StandbyPhase::WakingPaintCloaked {
+            target_rev,
+            painted_once: false,
+            started: Instant::now(),
+        };
+        ctx.request_repaint();
+    }
+
+    fn finish_reveal_uncloak_and_focus(&mut self, ctx: &egui::Context) {
+        if let Some(hwnd) = self.hwnd {
+            crate::startup_prof::mark("before_dwm_flush");
+            windows_integration::dwm_flush();
+            crate::startup_prof::mark("after_dwm_flush_before_uncloak");
+            windows_integration::set_window_cloaked(hwnd, false);
+            windows_integration::activate_window_hwnd(hwnd);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        crate::startup_prof::mark("warm_window_shown");
+        self.standby = StandbyPhase::Visible;
+    }
+
+    fn save_window_size_if_valid(&mut self) {
+        let (w, h) = self.last_window_size;
+        if w >= 640.0 && h >= 440.0 {
+            self.config.window_width = w;
+            self.config.window_height = h;
+            self.config.save();
+        }
+    }
+
+    // ---- Background Event & IPC Polling (runs inside App::logic even when hidden!) ----
+
+    fn drain_ipc(&mut self, ctx: &egui::Context) {
+        let mut latest_cmd = None;
+        if let Some(ref rx) = self.ipc_rx {
+            while let Some(cmd) = rx.try_recv() {
+                let is_quit = matches!(cmd, IpcCommand::Quit);
+                latest_cmd = Some(cmd);
+                if is_quit {
+                    break;
+                }
+            }
+        }
+        let Some(cmd) = latest_cmd else {
+            return;
+        };
+
+        match cmd {
+            IpcCommand::Open(path) => {
+                crate::startup_prof::mark("ipc_open_received");
+                let was_hidden = matches!(
+                    self.standby,
+                    StandbyPhase::Hidden
+                        | StandbyPhase::HidingBlankFrame
+                        | StandbyPhase::HidingAfterSwap
+                ) || self.hwnd.is_some_and(|h| {
+                    !windows_integration::is_window_visible_hwnd(h)
+                        || windows_integration::is_iconic_hwnd(h)
                 });
-            }));
+                if was_hidden {
+                    if let Some(hwnd) = self.hwnd {
+                        windows_integration::set_window_cloaked(hwnd, true);
+                        if !windows_integration::is_window_visible_hwnd(hwnd) {
+                            windows_integration::show_window_hwnd_no_activate(hwnd);
+                        }
+                    }
+                    self.blank_for_standby = true;
+                    self.standby = StandbyPhase::WakingDecodeWait {
+                        was_hidden: true,
+                        started: Instant::now(),
+                    };
+                } else {
+                    self.blank_for_standby = false;
+                    if let Some(hwnd) = self.hwnd {
+                        windows_integration::activate_window_hwnd(hwnd);
+                    }
+                }
+                self.open_path(&path, ctx);
+                if matches!(self.standby, StandbyPhase::WakingDecodeWait { .. }) {
+                    ctx.request_repaint_after(Duration::from_millis(180));
+                }
+            }
+            IpcCommand::Show => {
+                let was_hidden = matches!(
+                    self.standby,
+                    StandbyPhase::Hidden
+                        | StandbyPhase::HidingBlankFrame
+                        | StandbyPhase::HidingAfterSwap
+                );
+                self.blank_for_standby = false;
+                let rev = self.bump_visual_revision();
+                self.begin_cloaked_reveal(was_hidden, rev, ctx);
+            }
+            IpcCommand::Quit => {
+                self.quit_completely(ctx);
+            }
+        }
+    }
+
+    fn poll_async_loads(&mut self, ctx: &egui::Context) {
+        // 1. Poll T=0ms preload directory scan if still pending
+        if let Some((scan_gen, nav_rx)) = self.preload_nav_rx.take() {
+            if let Some(nav) = nav_rx.try_recv() {
+                self.apply_async_navigator(nav, scan_gen, ctx);
+            } else {
+                self.preload_nav_rx = Some((scan_gen, nav_rx));
+            }
+        }
+
+        // 2. Poll active foreground decode / permit future using event-driven egui waker
+        let Some(wait) = self.active_load.take() else {
+            return;
+        };
+
+        match wait {
+            ActiveLoadWait::Preload {
+                generation,
+                path,
+                key,
+                rx,
+            } => {
+                if let Some(res) = rx.try_recv() {
+                    self.finish_foreground_decode_result(generation, path, key, res, ctx);
+                } else {
+                    self.active_load = Some(ActiveLoadWait::Preload {
+                        generation,
+                        path,
+                        key,
+                        rx,
+                    });
+                }
+            }
+            ActiveLoadWait::SharedJob {
+                generation,
+                path,
+                key,
+                mut handle,
+                joined_prefetch,
+            } => {
+                let waker = egui_repaint_waker(ctx.clone());
+                let mut cx = Context::from_waker(&waker);
+                match Pin::new(&mut handle).poll(&mut cx) {
+                    Poll::Ready(res) => {
+                        if joined_prefetch
+                            && matches!(&res, Err(e) if e.starts_with(PREFETCH_BUDGET_SKIP_PREFIX))
+                        {
+                            // Joined prefetch skipped oversized file -> estimate off UI thread then
+                            // wait asynchronously for a real foreground permit (R2-05!).
+                            self.spawn_promoted_retry_estimate(generation, path, key, ctx);
+                        } else {
+                            self.finish_foreground_decode_result(generation, path, key, res, ctx);
+                        }
+                    }
+                    Poll::Pending => {
+                        self.active_load = Some(ActiveLoadWait::SharedJob {
+                            generation,
+                            path,
+                            key,
+                            handle,
+                            joined_prefetch,
+                        });
+                    }
+                }
+            }
+            ActiveLoadWait::PromotedRetryWaitPermit {
+                generation,
+                path,
+                key,
+                mut permit_fut,
+            } => {
+                let waker = egui_repaint_waker(ctx.clone());
+                let mut cx = Context::from_waker(&waker);
+                match Pin::new(&mut permit_fut).poll(&mut cx) {
+                    Poll::Ready(permit) => {
+                        self.spawn_promoted_retry_decode(generation, path, key, permit, ctx);
+                    }
+                    Poll::Pending => {
+                        self.active_load = Some(ActiveLoadWait::PromotedRetryWaitPermit {
+                            generation,
+                            path,
+                            key,
+                            permit_fut,
+                        });
+                    }
+                }
+            }
+            ActiveLoadWait::PromotedRetryDecoding { generation } => {
+                self.active_load = Some(ActiveLoadWait::PromotedRetryDecoding { generation });
+            }
+        }
+    }
+
+    fn drain_bg_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::DirScanDone {
+                    scan_gen,
+                    nav,
+                    first_target,
+                    from_directory_open,
+                } => {
+                    if scan_gen != self.dir_scan_generation {
+                        continue;
+                    }
+                    if from_directory_open {
+                        if let Some(target) = first_target {
+                            self.navigator = nav;
+                            if self
+                                .loader
+                                .set_directory(self.navigator.directory.as_deref())
+                            {
+                                self.inflight_prefetch_paths.clear();
+                            }
+                            self.load_image(target, ctx);
+                        } else {
+                            self.clear_active_view();
+                            self.blank_for_standby = false;
+                            self.session.load_error = Some(format!(
+                                "未在 {} 中找到可支持的图片文件",
+                                nav.directory
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default()
+                            ));
+                            ctx.send_viewport_cmd(ViewportCommand::Title(
+                                "Lumina Image Viewer".to_string(),
+                            ));
+                            let rev = self.bump_visual_revision();
+                            if let StandbyPhase::WakingDecodeWait { was_hidden, .. } = self.standby
+                            {
+                                self.begin_cloaked_reveal(was_hidden, rev, ctx);
+                            }
+                        }
+                    } else {
+                        self.apply_async_navigator(nav, scan_gen, ctx);
+                    }
+                }
+                BgEvent::PromotedRetryEstimate {
+                    generation,
+                    path,
+                    key,
+                    estimated_bytes,
+                } => {
+                    if generation != self.session.load_generation {
+                        continue;
+                    }
+                    let permit_fut = self
+                        .inflight_budget
+                        .acquire_foreground_async(estimated_bytes);
+                    self.active_load = Some(ActiveLoadWait::PromotedRetryWaitPermit {
+                        generation,
+                        path,
+                        key,
+                        permit_fut,
+                    });
+                    self.poll_async_loads(ctx);
+                }
+                BgEvent::PromotedRetryDecoded {
+                    generation,
+                    path,
+                    key,
+                    result,
+                } => {
+                    if generation != self.session.load_generation {
+                        continue;
+                    }
+                    self.active_load = None;
+                    self.finish_foreground_decode_result(generation, path, key, result, ctx);
+                }
+                BgEvent::PrefetchDone {
+                    path,
+                    epoch,
+                    outcome,
+                } => {
+                    self.inflight_prefetch_paths.remove(&path);
+                    if !self.loader.should_commit_prefetch(epoch) {
+                        continue;
+                    }
+                    if let Some((key, Ok(loaded))) = outcome {
+                        if !self.cache.contains_key(&key) {
+                            let evicted = self.cache.insert(key, loaded);
+                            self.drop_evicted_textures(evicted);
+                        }
+                    }
+                }
+                BgEvent::TransformDone { ticket, render } => {
+                    if !self.transform_tracker.commit(
+                        ticket,
+                        self.session.load_generation,
+                        self.session.displayed_base_image_id,
+                    ) {
+                        // Rejected stale/mismatched transform -> drop immediately
+                        continue;
+                    }
+                    if let Some(old_tx) = self.transformed_render.take() {
+                        self.drop_gpu_textures_for(old_tx.id);
+                    }
+                    self.session.set_active_render_id(render.id);
+                    self.active_render = Some(render.clone());
+                    self.transformed_render = Some(render);
+                    if let Some(active) = self.active_image.as_ref() {
+                        let (ew, eh) = self
+                            .applied_transform()
+                            .effective_dimensions(active.metadata.width, active.metadata.height);
+                        if self.viewport.fit_mode == FitMode::FitToWindow {
+                            self.sync_fit_for_dimensions(ew, eh);
+                        }
+                    }
+                    self.bump_visual_revision();
+                }
+                BgEvent::DialogPicked(path) => {
+                    self.open_path(&path, ctx);
+                }
+            }
         }
     }
 
@@ -319,8 +886,7 @@ impl ImageViewer {
         &mut self,
         mut nav: FolderNavigator,
         scan_gen: u64,
-        window: &Window,
-        cx: &mut Context<Self>,
+        ctx: &egui::Context,
     ) {
         if scan_gen != self.dir_scan_generation {
             return;
@@ -340,342 +906,31 @@ impl ImageViewer {
             .loader
             .set_directory(self.navigator.directory.as_deref())
         {
-            self.prefetch_tasks.clear();
+            self.inflight_prefetch_paths.clear();
         }
-        self.schedule_prefetch(window, cx);
-        cx.notify();
+        self.schedule_prefetch(ctx);
     }
 
-    fn start_ipc_listener(
-        &mut self,
-        rx: AsyncReceiver<IpcCommand>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        self._ipc_task = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Some(mut cmd) = rx.recv().await {
-                while let Some(next) = rx.try_recv() {
-                    if matches!(cmd, IpcCommand::Quit) {
-                        break;
-                    }
-                    cmd = next;
-                }
-                let ok = this.update_in(cx, |viewer, window, cx| match cmd {
-                    IpcCommand::Open(path) => {
-                        crate::startup_prof::mark("ipc_open_received");
-                        viewer.window_vis_seq = viewer.window_vis_seq.wrapping_add(1);
-                        viewer.window_vis_task = None;
-                        viewer.blank_for_standby = false;
-                        viewer.pending_reveal = true;
-                        viewer.open_path(&path, window, cx);
-                        if viewer.pending_reveal {
-                            viewer.schedule_reveal_fallback(window, cx);
-                        }
-                    }
-                    IpcCommand::Show => {
-                        viewer.blank_for_standby = false;
-                        viewer.pending_reveal = true;
-                        let target_rev = viewer.bump_visual_revision();
-                        cx.notify();
-                        window.refresh();
-                        viewer.schedule_reveal_after_paint(target_rev, window, cx);
-                    }
-                    IpcCommand::Quit => {
-                        viewer.quit_completely(window, cx);
-                    }
-                });
-                if ok.is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-
-    fn bump_visual_revision(&mut self) -> u64 {
-        self.visual_revision = self.visual_revision.wrapping_add(1).max(1);
-        self.visual_revision
-    }
-
-    fn schedule_reveal_fallback(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.reveal_fallback_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(180))
-                .await;
-            let _ = this.update_in(cx, |viewer, window, cx| {
-                if viewer.pending_reveal || viewer.is_hidden {
-                    viewer.blank_for_standby = false;
-                    if viewer.session.is_loading {
-                        viewer.show_loading_badge = true;
-                    }
-                    let target_rev = viewer.bump_visual_revision();
-                    cx.notify();
-                    window.refresh();
-                    viewer.schedule_reveal_after_paint(target_rev, window, cx);
-                }
-            });
-        }));
-    }
-
-    /// Presents the freshly updated frame into the D3D11/DComposition surface (offscreen while
-    /// cloaked if currently hidden or minimized) BEFORE uncloaking and activating the window.
-    /// This runs outside GPUI's `App` RefCell borrow so synchronous `WM_SHOWWINDOW` / `WM_PAINT`
-    /// redraws actually draw and present immediately, guaranteeing zero stale-image flash.
-    fn schedule_reveal_after_paint(
-        &mut self,
-        target_rev: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reveal_fallback_task = None;
-        self.window_vis_seq = self.window_vis_seq.wrapping_add(1);
-        let my_seq = self.window_vis_seq;
-        let Some(hwnd) = self.hwnd else {
-            self.is_hidden = false;
-            self.pending_reveal = false;
-            window.activate_window();
-            window.refresh();
-            return;
-        };
-        let was_hidden = self.is_hidden;
-        let rendered_rev = self.rendered_revision.clone();
-        window.refresh();
-
-        self.window_vis_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let needs_show = was_hidden || windows_integration::is_iconic_hwnd(hwnd);
-            if needs_show {
-                windows_integration::set_window_cloaked(hwnd, true);
-                windows_integration::show_window_hwnd_no_activate(hwnd);
-            }
-
-            if rendered_rev.load(Ordering::Acquire) < target_rev {
-                windows_integration::force_redraw_window_now(hwnd);
-            }
-            for _ in 0..30 {
-                if rendered_rev.load(Ordering::Acquire) >= target_rev {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(4))
-                    .await;
-                let still_current = this
-                    .update(cx, |viewer, _| viewer.window_vis_seq == my_seq)
-                    .unwrap_or(false);
-                if !still_current {
-                    return;
-                }
-                windows_integration::force_redraw_window_now(hwnd);
-            }
-
-            // Wait one DWM composition cycle so the committed DComposition surface is latched
-            // before uncloaking or bringing the window to foreground.
-            cx.background_executor()
-                .spawn(async {
-                    windows_integration::dwm_flush();
-                })
-                .await;
-
-            let still_current = this
-                .update(cx, |viewer, _| viewer.window_vis_seq == my_seq)
-                .unwrap_or(false);
-            if !still_current {
-                return;
-            }
-
-            windows_integration::set_window_cloaked(hwnd, false);
-            if needs_show {
-                crate::startup_prof::mark("warm_window_shown");
-            }
-
-            let _ = this.update_in(cx, |viewer, window, _| {
-                if viewer.window_vis_seq == my_seq {
-                    viewer.is_hidden = false;
-                    viewer.pending_reveal = false;
-                    viewer.reveal_fallback_task = None;
-                    window.activate_window();
-                }
-            });
-        }));
-    }
-
-    pub fn handle_window_should_close(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.force_quit || !self.fast_standby || self.hwnd.is_none() || self.ipc_tx.is_none() {
-            if let Some(hwnd) = self.hwnd {
-                windows_integration::set_window_cloaked(hwnd, false);
-            }
-            self.tray_handle = None;
-            return true;
-        }
-
-        if window.is_fullscreen() {
-            window.toggle_fullscreen();
-        }
-        self.dir_scan_generation = self.dir_scan_generation.wrapping_add(1);
-        self.dir_scan_task = None;
-        self.reveal_fallback_task = None;
-        self.loading_badge_task = None;
-        self.show_loading_badge = false;
-        self.pending_reveal = false;
-        self.blank_for_standby = true;
-        self.is_hidden = true;
-        self.window_vis_seq = self.window_vis_seq.wrapping_add(1);
-        let my_seq = self.window_vis_seq;
-
-        // Immediately cloak so the window vanishes in <1ms without DWM flicker,
-        // then render one clean blank frame into the swapchain before SW_HIDE so the
-        // previous image can never linger in GPU frontbuffers on the next wake.
-        if let Some(hwnd) = self.hwnd {
-            windows_integration::set_window_cloaked(hwnd, true);
-        }
-
-        let active_render = self.active_render.take();
-        self.clear_active_view(window, cx);
-        let mut dropped_active = false;
-        for old in self.cache.clear() {
-            if active_render.as_ref().is_some_and(|a| a.id == old.id) {
-                dropped_active = true;
-            }
-            cx.drop_image(old, Some(window));
-        }
-        if let Some(active) = active_render {
-            if !dropped_active {
-                cx.drop_image(active, Some(window));
-            }
-        }
-        window.set_window_title("Lumina Image Viewer");
-        let blank_rev = self.bump_visual_revision();
-        cx.notify();
-        window.refresh();
-
-        if let Some(hwnd) = self.hwnd {
-            let rendered_rev = self.rendered_revision.clone();
-            self.window_vis_task = Some(cx.spawn_in(window, async move |this, cx| {
-                windows_integration::force_redraw_window_now(hwnd);
-                for _ in 0..10 {
-                    if rendered_rev.load(Ordering::Acquire) >= blank_rev {
-                        break;
-                    }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(4))
-                        .await;
-                    let still_hiding = this
-                        .update(cx, |viewer, _| {
-                            viewer.window_vis_seq == my_seq && viewer.is_hidden
-                        })
-                        .unwrap_or(false);
-                    if !still_hiding {
-                        return;
-                    }
-                    windows_integration::force_redraw_window_now(hwnd);
-                }
-
-                let still_hiding = this
-                    .update(cx, |viewer, _| {
-                        viewer.window_vis_seq == my_seq && viewer.is_hidden
-                    })
-                    .unwrap_or(false);
-                if still_hiding {
-                    windows_integration::hide_window_hwnd(hwnd);
-                    windows_integration::set_window_cloaked(hwnd, false);
-                }
-            }));
-        }
-        false
-    }
-
-    pub fn request_close_or_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.handle_window_should_close(window, cx) {
-            window.remove_window();
-        }
-    }
-
-    pub fn quit_completely(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.force_quit = true;
-        self.window_vis_seq = self.window_vis_seq.wrapping_add(1);
-        self.window_vis_task = None;
-        self.reveal_fallback_task = None;
-        if let Some(hwnd) = self.hwnd {
-            windows_integration::set_window_cloaked(hwnd, false);
-        }
-        self.tray_handle = None;
-        self.clear_active_view(window, cx);
-        for old in self.cache.clear() {
-            cx.drop_image(old, Some(window));
-        }
-        window.remove_window();
-        cx.quit();
-    }
-
-    pub fn toggle_fast_standby(&mut self, cx: &mut Context<Self>) {
-        self.fast_standby = !self.fast_standby;
-        self.config.fast_standby = self.fast_standby;
-        self.config.save();
-        if self.fast_standby {
-            if self.tray_handle.is_none() {
-                if let Some(tx) = self.ipc_tx.as_ref() {
-                    self.tray_handle = Some(TrayHandle::spawn(tx.clone()));
-                }
-            }
-            self.show_toast("⚡ 秒开常驻：开启（关闭窗口缩入托盘，Ctrl+Q 彻底退出）", cx);
-        } else {
-            self.tray_handle = None;
-            self.show_toast("⚡ 秒开常驻：关闭（关闭窗口将直接退出程序）", cx);
-        }
-        cx.notify();
-    }
-
-    pub fn desired_transform(&self) -> TransformState {
-        self.transform_tracker.desired
-    }
-
-    pub fn applied_transform(&self) -> TransformState {
-        self.transform_tracker.applied
-    }
-
-    pub fn actionable_displayed_path(&self) -> Option<&Path> {
-        if self.active_image.is_none() {
-            return None;
-        }
-        self.session
-            .actionable_displayed_path(self.navigator.current().map(PathBuf::as_path))
-    }
-
-    pub fn mark_paint_succeeded(&mut self, image_id: gpui::ImageId, cx: &mut Context<Self>) {
-        if self.session.mark_paint_succeeded(image_id) {
-            cx.notify();
-        }
-    }
-
-    pub fn report_paint_error_once(
-        &mut self,
-        image_id: gpui::ImageId,
-        error: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.session.mark_paint_failed(image_id, error) {
-            cx.notify();
-        }
-    }
-
-    fn clear_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_active_view(&mut self) {
         self.session.clear_view();
         self.loader.invalidate_prefetches();
-        self.prefetch_tasks.clear();
+        self.inflight_prefetch_paths.clear();
         self.transform_tracker.reset();
-        self.load_task = None;
-        self.transform_task = None;
-        self.animation_task = None;
+        self.active_load = None;
+        self.load_started_at = None;
+        self.show_loading_badge = false;
         if let Some(old_tx) = self.transformed_render.take() {
-            cx.drop_image(old_tx, Some(window));
+            self.drop_gpu_textures_for(old_tx.id);
+        }
+        if let Some(old_active) = self.active_render.take() {
+            self.drop_gpu_textures_for(old_active.id);
         }
         self.active_image = None;
-        self.active_render = None;
     }
 
-    pub fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    // ---- File Opening & Directory Scanning ----
+
+    pub fn open_path(&mut self, path: &Path, ctx: &egui::Context) {
         let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let normalized = strip_verbatim_prefix(&resolved);
 
@@ -717,490 +972,411 @@ impl ImageViewer {
                     synced_from_explorer: false,
                 };
                 if self.loader.set_directory(Some(&dir_for_sort)) {
-                    self.prefetch_tasks.clear();
+                    self.inflight_prefetch_paths.clear();
                 }
             }
 
-            self.load_image(normalized.clone(), window, cx);
+            self.load_image(normalized.clone(), ctx);
 
             self.dir_scan_generation = self.dir_scan_generation.wrapping_add(1);
             let scan_gen = self.dir_scan_generation;
-            let scan_path = normalized;
-            self.dir_scan_task = Some(cx.spawn_in(window, async move |this, cx| {
-                let nav = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let mut nav = FolderNavigator::default();
-                        let _ = nav.open_path_with_sort(&scan_path, sort_opts);
-                        nav
-                    })
-                    .await;
-                let _ = this.update_in(cx, |viewer, window, cx| {
-                    viewer.apply_async_navigator(nav, scan_gen, window, cx);
-                });
-            }));
+            let tx = self.bg_tx.clone();
+            let ctx_wake = ctx.clone();
+            thread::Builder::new()
+                .name("lumina-dir-scan".into())
+                .spawn(move || {
+                    let mut nav = FolderNavigator::default();
+                    let _ = nav.open_path_with_sort(&normalized, sort_opts);
+                    let _ = tx.send(BgEvent::DirScanDone {
+                        scan_gen,
+                        nav,
+                        first_target: None,
+                        from_directory_open: false,
+                    });
+                    ctx_wake.request_repaint();
+                })
+                .ok();
             return;
         }
 
+        // Opening a directory directly
         self.dir_scan_generation = self.dir_scan_generation.wrapping_add(1);
         let scan_gen = self.dir_scan_generation;
-        let scan_dir = normalized;
-        self.dir_scan_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let (nav, first_target) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut nav = FolderNavigator::default();
-                    let first = nav.open_path_with_sort(&scan_dir, sort_opts);
-                    (nav, first)
-                })
-                .await;
-            let _ = this.update_in(cx, |viewer, window, cx| {
-                if scan_gen != viewer.dir_scan_generation {
-                    return;
-                }
-                if let Some(target) = first_target {
-                    viewer.navigator = nav;
-                    if viewer
-                        .loader
-                        .set_directory(viewer.navigator.directory.as_deref())
-                    {
-                        viewer.prefetch_tasks.clear();
-                    }
-                    viewer.load_image(target, window, cx);
-                } else {
-                    viewer.clear_active_view(window, cx);
-                    viewer.blank_for_standby = false;
-                    viewer.session.load_error = Some(format!(
-                        "未在 {} 中找到可支持的图片文件",
-                        nav.directory
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
-                    ));
-                    window.set_window_title("Lumina Image Viewer");
-                    let target_rev = viewer.bump_visual_revision();
-                    cx.notify();
-                    if viewer.is_hidden || viewer.pending_reveal {
-                        viewer.schedule_reveal_after_paint(target_rev, window, cx);
-                    }
-                }
-            });
-        }));
+        let tx = self.bg_tx.clone();
+        let ctx_wake = ctx.clone();
+        thread::Builder::new()
+            .name("lumina-dir-open".into())
+            .spawn(move || {
+                let mut nav = FolderNavigator::default();
+                let first_target = nav.open_path_with_sort(&normalized, sort_opts);
+                let _ = tx.send(BgEvent::DirScanDone {
+                    scan_gen,
+                    nav,
+                    first_target,
+                    from_directory_open: true,
+                });
+                ctx_wake.request_repaint();
+            })
+            .ok();
     }
 
-    pub fn toggle_sort_menu(&mut self, cx: &mut Context<Self>) {
-        self.show_sort_menu = !self.show_sort_menu;
-        if self.show_sort_menu {
-            self.chrome_visible = true;
-        }
-        cx.notify();
-    }
-
-    fn update_sort_options(&mut self, opts: SortOptions, window: &Window, cx: &mut Context<Self>) {
-        self.navigator.apply_sort(opts);
-        if let Some(dir) = self.navigator.directory.clone() {
-            self.config.set_sort_for_directory(&dir, opts);
-        } else {
-            self.config.default_sort = opts;
-            self.config.save();
-        }
-        let label = opts.short_label(self.navigator.synced_from_explorer);
-        self.show_toast(format!("排序已更新：{label}"), cx);
-        self.schedule_prefetch(window, cx);
-        cx.notify();
-    }
-
-    pub fn set_sort_field(&mut self, field: SortField, window: &Window, cx: &mut Context<Self>) {
-        let mut opts = self.navigator.sort_options;
-        opts.field = field;
-        if self.navigator.synced_from_explorer {
-            opts.sync_explorer = false;
-        }
-        self.update_sort_options(opts, window, cx);
-    }
-
-    pub fn set_sort_direction(
-        &mut self,
-        direction: SortDirection,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut opts = self.navigator.sort_options;
-        opts.direction = direction;
-        if self.navigator.synced_from_explorer {
-            opts.sync_explorer = false;
-        }
-        self.update_sort_options(opts, window, cx);
-    }
-
-    pub fn set_group_by_date(
-        &mut self,
-        group_by_date: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut opts = self.navigator.sort_options;
-        opts.group_by_date = group_by_date;
-        if self.navigator.synced_from_explorer {
-            opts.sync_explorer = false;
-        }
-        self.update_sort_options(opts, window, cx);
-    }
-
-    pub fn toggle_sync_explorer(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let mut opts = self.navigator.sort_options;
-        opts.sync_explorer = !opts.sync_explorer;
-        self.update_sort_options(opts, window, cx);
-    }
-
-    fn load_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_image(&mut self, path: PathBuf, ctx: &egui::Context) {
         let generation = self.session.begin_load(path.clone());
-        // Cancel any in-flight transform for the previous image, but preserve the currently
-        // displayed image's viewport, applied transform, and GPU texture until the new image
-        // actually arrives so switching never jolts the previous image.
-        self.transform_task = None;
-        self.loading_badge_task = None;
+        // Preserve previous image's viewport, applied transform, and GPU texture while loading
+        // so switching never jolts the previous image (R2-01 + anti-flicker).
         self.show_loading_badge = false;
+        self.load_started_at = Some(Instant::now());
 
         let key = LoadKey::from_path(path.clone());
 
         // Fast path: version-validated cache hit (0ms instant switch!)
         if let Some(cached) = self.cache.get_key(&key) {
+            self.active_load = None;
             if self
                 .session
                 .finish_load_ok(generation, path, cached.base_render.id)
             {
-                self.apply_loaded_image(cached, window, cx);
-                self.schedule_prefetch(window, cx);
+                self.apply_loaded_image(cached, ctx);
+                self.schedule_prefetch(ctx);
             }
             return;
         }
 
-        // Only reveal the subtle loading badge if decoding takes longer than 120ms,
-        // preventing distracting 1-frame badge flashes on fast local switches.
+        // Request delayed repaint at 120ms to reveal subtle loading badge only if slow
         if self.active_image.is_some() {
-            self.loading_badge_task = Some(cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let _ = this.update(cx, |viewer, cx| {
-                    if viewer.session.load_generation == generation && viewer.session.is_loading {
-                        viewer.show_loading_badge = true;
-                        cx.notify();
-                    }
-                });
-            }));
-        } else {
-            cx.notify();
+            ctx.request_repaint_after(Duration::from_millis(125));
         }
 
         let budget_tracker = self.inflight_budget.clone();
-        let (handle, joined_prefetch) =
-            match self.loader.acquire(key.clone(), DecodeRole::Foreground) {
-                AcquireJob::Joined {
-                    handle,
-                    promoted_to_foreground,
-                } => (handle, promoted_to_foreground),
-                AcquireJob::Spawn {
-                    handle, completer, ..
-                } => {
-                    let target_path = path.clone();
-                    let bg_budget = budget_tracker.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let cfg = bg_budget.config();
-                            let est = estimate_decoded_frame_bytes(&target_path)
-                                .min(cfg.max_single_image_bytes);
-                            run_foreground_job(bg_budget, est, completer, move || {
-                                LoadedImage::load_from_path_with_budget(
-                                    &target_path,
-                                    &cfg,
-                                    DecodeRole::Foreground,
-                                )
-                            })
-                            .await;
-                        })
-                        .detach();
-                    (handle, false)
-                }
-            };
-
-        let key_for_task = key.clone();
-        self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut decode_result = handle.await;
-
-            // If we joined a prefetch that intentionally skipped an oversized image/animation,
-            // fall back cleanly to a full-budget foreground decode under strict permit admission.
-            if joined_prefetch
-                && matches!(&decode_result, Err(e) if e.starts_with(PREFETCH_BUDGET_SKIP_PREFIX))
-            {
-                let retry_path = path.clone();
-                let cfg = budget_tracker.config();
-                let est =
-                    cx.background_executor()
-                        .spawn({
-                            let p = retry_path.clone();
-                            async move {
-                                estimate_decoded_frame_bytes(&p).min(cfg.max_single_image_bytes)
-                            }
-                        })
-                        .await;
-                // Wait asynchronously for a real foreground permit (cancels cleanly if load_task
-                // is dropped before a permit opens, never entering the decoder without a permit).
-                let permit = budget_tracker.acquire_foreground_async(est).await;
-                decode_result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let _permit = permit;
-                        LoadedImage::load_from_path_with_budget(
-                            &retry_path,
-                            &cfg,
-                            DecodeRole::Foreground,
-                        )
+        let (handle, joined_prefetch) = match self
+            .loader
+            .acquire(key.clone(), DecodeRole::Foreground)
+        {
+            AcquireJob::Joined {
+                handle,
+                promoted_to_foreground,
+            } => (handle, promoted_to_foreground),
+            AcquireJob::Spawn {
+                handle, completer, ..
+            } => {
+                let target_path = path.clone();
+                let bg_budget = budget_tracker.clone();
+                let ctx_wake = ctx.clone();
+                thread::Builder::new()
+                    .name("lumina-decode".into())
+                    .spawn(move || {
+                        let cfg = bg_budget.config();
+                        let est = estimate_decoded_frame_bytes(&target_path)
+                            .min(cfg.max_single_image_bytes);
+                        block_on_simple(run_foreground_job(bg_budget, est, completer, move || {
+                            LoadedImage::load_from_path_with_budget(
+                                &target_path,
+                                &cfg,
+                                DecodeRole::Foreground,
+                            )
+                        }));
+                        ctx_wake.request_repaint();
                     })
-                    .await;
+                    .ok();
+                (handle, false)
             }
+        };
 
-            let _ = this.update_in(cx, |viewer, window, cx| {
-                if viewer.session.load_generation != generation {
-                    return;
-                }
-                match decode_result {
-                    Ok(loaded) => {
-                        let evicted = viewer.cache.insert(key_for_task.clone(), loaded.clone());
-                        for old in evicted {
-                            let keep = viewer
-                                .active_render
-                                .as_ref()
-                                .is_some_and(|cur| cur.id == old.id);
-                            if !keep {
-                                cx.drop_image(old, Some(window));
-                            }
-                        }
-                        if viewer
-                            .session
-                            .finish_load_ok(generation, path, loaded.base_render.id)
-                        {
-                            viewer.apply_loaded_image(loaded, window, cx);
-                            viewer.schedule_prefetch(window, cx);
-                        }
-                    }
-                    Err(err) => {
-                        let clean_err = err
-                            .strip_prefix(PREFETCH_BUDGET_SKIP_PREFIX)
-                            .unwrap_or(&err)
-                            .to_string();
-                        if viewer.session.finish_load_err(generation, clean_err) {
-                            viewer.loading_badge_task = None;
-                            viewer.show_loading_badge = false;
-                            viewer.blank_for_standby = false;
-                            viewer.transform_tracker.reset();
-                            viewer.transform_task = None;
-                            viewer.animation_task = None;
-                            if let Some(old_tx) = viewer.transformed_render.take() {
-                                cx.drop_image(old_tx, Some(window));
-                            }
-                            viewer.active_image = None;
-                            viewer.active_render = None;
-                            let target_rev = viewer.bump_visual_revision();
-                            cx.notify();
-                            if viewer.is_hidden || viewer.pending_reveal {
-                                viewer.schedule_reveal_after_paint(target_rev, window, cx);
-                            }
-                        }
-                    }
-                }
-            });
-        }));
+        self.active_load = Some(ActiveLoadWait::SharedJob {
+            generation,
+            path,
+            key,
+            handle,
+            joined_prefetch,
+        });
+        // Immediately register our egui waker onto the SharedJobHandle
+        self.poll_async_loads(ctx);
     }
 
-    fn apply_loaded_image(
+    fn spawn_promoted_retry_estimate(
         &mut self,
-        loaded: LoadedImage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        generation: u64,
+        path: PathBuf,
+        key: LoadKey,
+        ctx: &egui::Context,
     ) {
+        let cfg = self.inflight_budget.config();
+        let tx = self.bg_tx.clone();
+        let ctx_wake = ctx.clone();
+        self.active_load = Some(ActiveLoadWait::PromotedRetryDecoding { generation });
+        thread::Builder::new()
+            .name("lumina-retry-est".into())
+            .spawn(move || {
+                let estimated_bytes =
+                    estimate_decoded_frame_bytes(&path).min(cfg.max_single_image_bytes);
+                let _ = tx.send(BgEvent::PromotedRetryEstimate {
+                    generation,
+                    path,
+                    key,
+                    estimated_bytes,
+                });
+                ctx_wake.request_repaint();
+            })
+            .ok();
+    }
+
+    fn spawn_promoted_retry_decode(
+        &mut self,
+        generation: u64,
+        path: PathBuf,
+        key: LoadKey,
+        permit: BudgetPermit,
+        ctx: &egui::Context,
+    ) {
+        let cfg = self.inflight_budget.config();
+        let tx = self.bg_tx.clone();
+        let ctx_wake = ctx.clone();
+        self.active_load = Some(ActiveLoadWait::PromotedRetryDecoding { generation });
+        thread::Builder::new()
+            .name("lumina-retry-decode".into())
+            .spawn(move || {
+                let _permit = permit;
+                let result =
+                    LoadedImage::load_from_path_with_budget(&path, &cfg, DecodeRole::Foreground);
+                let _ = tx.send(BgEvent::PromotedRetryDecoded {
+                    generation,
+                    path,
+                    key,
+                    result,
+                });
+                ctx_wake.request_repaint();
+            })
+            .ok();
+    }
+
+    fn finish_foreground_decode_result(
+        &mut self,
+        generation: u64,
+        path: PathBuf,
+        key: LoadKey,
+        decode_result: Result<LoadedImage, String>,
+        ctx: &egui::Context,
+    ) {
+        if self.session.load_generation != generation {
+            return;
+        }
+        match decode_result {
+            Ok(loaded) => {
+                let evicted = self.cache.insert(key, loaded.clone());
+                self.drop_evicted_textures(evicted);
+                if self
+                    .session
+                    .finish_load_ok(generation, path, loaded.base_render.id)
+                {
+                    self.apply_loaded_image(loaded, ctx);
+                    self.schedule_prefetch(ctx);
+                }
+            }
+            Err(err) => {
+                let clean_err = err
+                    .strip_prefix(PREFETCH_BUDGET_SKIP_PREFIX)
+                    .unwrap_or(&err)
+                    .to_string();
+                if self.session.finish_load_err(generation, clean_err) {
+                    self.load_started_at = None;
+                    self.show_loading_badge = false;
+                    self.blank_for_standby = false;
+                    self.transform_tracker.reset();
+                    if let Some(old_tx) = self.transformed_render.take() {
+                        self.drop_gpu_textures_for(old_tx.id);
+                    }
+                    if let Some(old_act) = self.active_render.take() {
+                        self.drop_gpu_textures_for(old_act.id);
+                    }
+                    self.active_image = None;
+                    let rev = self.bump_visual_revision();
+                    if let StandbyPhase::WakingDecodeWait { was_hidden, .. } = self.standby {
+                        self.begin_cloaked_reveal(was_hidden, rev, ctx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_loaded_image(&mut self, loaded: LoadedImage, ctx: &egui::Context) {
         let title = format!("{} — Lumina", loaded.metadata.file_name);
-        window.set_window_title(&title);
+        ctx.send_viewport_cmd(ViewportCommand::Title(title));
         crate::startup_prof::mark("apply_loaded_image_done");
 
         // Atomically reset per-image state at the exact frame the new image swaps in.
-        self.loading_badge_task = None;
+        self.load_started_at = None;
         self.show_loading_badge = false;
         self.blank_for_standby = false;
         self.transform_tracker.reset();
-        self.transform_task = None;
         self.viewport = ViewportState::default();
         self.current_frame = 0;
         self.animation_playing = true;
-        self.animation_task = None;
+        self.last_frame_advance = Instant::now();
         if let Some(old_tx) = self.transformed_render.take() {
-            cx.drop_image(old_tx, Some(window));
+            self.drop_gpu_textures_for(old_tx.id);
         }
 
-        let is_animated = loaded.metadata.is_animated;
         let preview_note = loaded.metadata.preview_note.clone();
-        let meta = &loaded.metadata;
-        self.sync_fit_for_dimensions(meta.width, meta.height);
-
+        self.sync_fit_for_dimensions(loaded.metadata.width, loaded.metadata.height);
         self.session.set_active_render_id(loaded.base_render.id);
         self.active_render = Some(loaded.base_render.clone());
         self.active_image = Some(loaded);
 
-        if is_animated {
-            self.start_animation_loop(window, cx);
-        }
         if let Some(note) = preview_note {
-            self.show_toast(note, cx);
+            self.show_toast(note);
         }
 
         let target_rev = self.bump_visual_revision();
-        self.bump_chrome_activity(window, cx);
-        cx.notify();
+        self.bump_chrome_activity();
 
-        if self.is_hidden || self.pending_reveal {
-            self.schedule_reveal_after_paint(target_rev, window, cx);
+        if let StandbyPhase::WakingDecodeWait { was_hidden, .. } = self.standby {
+            self.begin_cloaked_reveal(was_hidden, target_rev, ctx);
         }
+        ctx.request_repaint();
     }
 
-    fn schedule_prefetch(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// Pure in-memory UI prefetch dispatch — zero synchronous `fs::metadata` or file-header reads
+    /// on the UI thread (R2-07!).
+    fn schedule_prefetch(&mut self, ctx: &egui::Context) {
         let targets = self.navigator.prefetch_targets();
         let cfg = self.inflight_budget.config();
         let current_epoch = self.loader.directory_epoch();
 
         for target in targets {
-            if self.prefetch_tasks.len() >= cfg.max_concurrent_prefetches {
+            if self.inflight_prefetch_paths.len() >= cfg.max_concurrent_prefetches {
                 break;
             }
-            // Pure in-memory deduplication on UI thread — ZERO synchronous fs::metadata or
-            // file-header reads! Slow HDD/network probing runs exclusively in bounded background tasks.
-            if self.prefetch_tasks.contains_key(&target)
+            if self.inflight_prefetch_paths.contains(&target)
                 || self.loader.has_inflight_path(&target)
                 || self.cache.contains_path(&target)
             {
                 continue;
             }
 
+            self.inflight_prefetch_paths.insert(target.clone());
             let coord_handle = self.loader.prefetch_handle();
             let bg_budget = self.inflight_budget.clone();
-            let path_for_bg = target.clone();
-            let path_for_key = target.clone();
-            let task = cx.spawn_in(window, async move |this, cx| {
-                let outcome = cx
-                    .background_executor()
-                    .spawn(async move {
-                        run_prefetched_probe_and_decode(
-                            &coord_handle,
-                            &bg_budget,
-                            current_epoch,
-                            || {
-                                let key = LoadKey::from_path(path_for_bg.clone());
-                                let est = estimate_decoded_frame_bytes(&key.path);
-                                (key, est)
-                            },
-                            |key| {
-                                LoadedImage::load_from_path_with_budget(
-                                    &key.path,
-                                    &cfg,
-                                    DecodeRole::Prefetch,
-                                )
-                            },
-                        )
-                    })
-                    .await;
-
-                let _ = this.update_in(cx, |viewer, window, cx| {
-                    viewer.prefetch_tasks.remove(&path_for_key);
-                    // Fence by directory epoch: stale prefetches from previous directories are
-                    // discarded and NEVER allowed to evict entries from the active directory.
-                    if !viewer.loader.should_commit_prefetch(current_epoch) {
-                        return;
-                    }
-                    if let Some((key, Ok(loaded))) = outcome {
-                        if !viewer.cache.contains_key(&key) {
-                            let evicted = viewer.cache.insert(key, loaded);
-                            for old in evicted {
-                                let keep = viewer
-                                    .active_render
-                                    .as_ref()
-                                    .is_some_and(|cur| cur.id == old.id);
-                                if !keep {
-                                    cx.drop_image(old, Some(window));
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-            self.prefetch_tasks.insert(target, task);
+            let tx = self.bg_tx.clone();
+            let ctx_wake = ctx.clone();
+            thread::Builder::new()
+                .name("lumina-prefetch".into())
+                .spawn(move || {
+                    let outcome = run_prefetched_probe_and_decode(
+                        &coord_handle,
+                        &bg_budget,
+                        current_epoch,
+                        || {
+                            let key = LoadKey::from_path(target.clone());
+                            let est = estimate_decoded_frame_bytes(&key.path);
+                            (key, est)
+                        },
+                        |key| {
+                            LoadedImage::load_from_path_with_budget(
+                                &key.path,
+                                &cfg,
+                                DecodeRole::Prefetch,
+                            )
+                        },
+                    );
+                    let _ = tx.send(BgEvent::PrefetchDone {
+                        path: target,
+                        epoch: current_epoch,
+                        outcome,
+                    });
+                    ctx_wake.request_repaint();
+                })
+                .ok();
         }
     }
 
-    fn start_animation_loop(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.animation_task = None;
-        let Some(active) = self.active_image.as_ref() else {
-            return;
-        };
-        if !active.metadata.is_animated || !self.animation_playing {
-            return;
+    // ---- Navigation, Zoom, Transform, Sort, Theme, File Actions ----
+
+    pub fn next_image(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.navigator.next() {
+            self.load_image(path, ctx);
         }
-        let generation = self.session.load_generation;
-        self.animation_task = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let delay_ms = this
-                    .read_with(cx, |viewer, _| {
-                        if !viewer.animation_playing || viewer.session.load_generation != generation
-                        {
-                            return None;
-                        }
-                        viewer
-                            .active_image
-                            .as_ref()
-                            .and_then(|img| img.frame_delays_ms.get(viewer.current_frame))
-                            .map(|&d| d.max(16))
-                    })
-                    .ok()
-                    .flatten();
-
-                let Some(ms) = delay_ms else {
-                    break;
-                };
-
-                cx.background_executor()
-                    .timer(Duration::from_millis(ms as u64))
-                    .await;
-
-                let keep_going = this
-                    .update_in(cx, |viewer, _window, cx| {
-                        if !viewer.animation_playing || viewer.session.load_generation != generation
-                        {
-                            return false;
-                        }
-                        if let Some(img) = viewer.active_image.as_ref() {
-                            let count = img.frame_delays_ms.len();
-                            if count > 1 {
-                                viewer.current_frame = (viewer.current_frame + 1) % count;
-                                cx.notify();
-                                return true;
-                            }
-                        }
-                        false
-                    })
-                    .unwrap_or(false);
-
-                if !keep_going {
-                    break;
-                }
-            }
-        }));
     }
 
-    fn request_transform_change(
-        &mut self,
-        new_transform: TransformState,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn prev_image(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.navigator.prev() {
+            self.load_image(path, ctx);
+        }
+    }
+
+    pub fn first_image(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.navigator.first() {
+            self.load_image(path, ctx);
+        }
+    }
+
+    pub fn last_image(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.navigator.last() {
+            self.load_image(path, ctx);
+        }
+    }
+
+    pub fn zoom_step(&mut self, zoom_in: bool) {
+        self.viewport.zoom_step(zoom_in);
+        self.bump_chrome_activity();
+    }
+
+    pub fn zoom_around_screen_pos(&mut self, factor: f32, screen_pos: Pos2) {
+        let (vw, vh) = self.effective_canvas_size();
+        let center_x = self.canvas_rect.left() + vw * 0.5;
+        let center_y = self.canvas_rect.top() + vh * 0.5;
+        self.viewport
+            .zoom_around_cursor(factor, screen_pos.x - center_x, screen_pos.y - center_y);
+        self.bump_chrome_activity();
+    }
+
+    pub fn fit_to_window(&mut self) {
+        if let Some(active) = self.active_image.as_ref() {
+            let (ew, eh) = self
+                .applied_transform()
+                .effective_dimensions(active.metadata.width, active.metadata.height);
+            self.sync_fit_for_dimensions(ew, eh);
+        }
+        self.bump_chrome_activity();
+    }
+
+    pub fn set_actual_size(&mut self) {
+        self.viewport.set_actual_size();
+        self.bump_chrome_activity();
+    }
+
+    pub fn toggle_fit_actual(&mut self) {
+        if self.viewport.fit_mode == FitMode::ActualSize {
+            self.fit_to_window();
+        } else {
+            self.set_actual_size();
+        }
+    }
+
+    pub fn rotate_cw(&mut self, ctx: &egui::Context) {
+        let mut next = self.desired_transform();
+        next.rotation = next.rotation.rotate_cw();
+        self.request_transform_change(next, ctx);
+    }
+
+    pub fn rotate_ccw(&mut self, ctx: &egui::Context) {
+        let mut next = self.desired_transform();
+        next.rotation = next.rotation.rotate_ccw();
+        self.request_transform_change(next, ctx);
+    }
+
+    pub fn flip_horizontal(&mut self, ctx: &egui::Context) {
+        let mut next = self.desired_transform();
+        next.flip_h = !next.flip_h;
+        self.request_transform_change(next, ctx);
+    }
+
+    pub fn flip_vertical(&mut self, ctx: &egui::Context) {
+        let mut next = self.desired_transform();
+        next.flip_v = !next.flip_v;
+        self.request_transform_change(next, ctx);
+    }
+
+    fn request_transform_change(&mut self, new_transform: TransformState, ctx: &egui::Context) {
         let Some((base_render, delays, w, h)) = self.active_image.as_ref().map(|a| {
             (
                 a.base_render.clone(),
@@ -1211,6 +1387,7 @@ impl ImageViewer {
         }) else {
             return;
         };
+
         let ticket = match self.transform_tracker.request_checked(
             &self.session,
             self.navigator.current().map(PathBuf::as_path),
@@ -1219,290 +1396,203 @@ impl ImageViewer {
         ) {
             Err(_) => return,
             Ok(None) => {
-                self.transform_task = None;
                 if let Some(old_tx) = self.transformed_render.take() {
-                    cx.drop_image(old_tx, Some(window));
+                    self.drop_gpu_textures_for(old_tx.id);
                 }
                 self.session.set_active_render_id(base_render.id);
                 self.active_render = Some(base_render);
                 if self.viewport.fit_mode == FitMode::FitToWindow {
                     self.sync_fit_for_dimensions(w, h);
                 }
-                cx.notify();
+                self.bump_visual_revision();
                 return;
             }
             Ok(Some(ticket)) => ticket,
         };
 
-        cx.notify();
-
-        self.transform_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let new_render =
-                cx.background_executor()
-                    .spawn(async move {
-                        build_transformed_render(&base_render, &delays, ticket.transform)
-                    })
-                    .await;
-
-            let _ = this.update_in(cx, |viewer, window, cx| {
-                if !viewer.transform_tracker.commit(
-                    ticket,
-                    viewer.session.load_generation,
-                    viewer.session.displayed_base_image_id,
-                ) {
-                    cx.drop_image(new_render, Some(window));
-                    return;
-                }
-                if let Some(old_tx) = viewer.transformed_render.take() {
-                    cx.drop_image(old_tx, Some(window));
-                }
-                viewer.session.set_active_render_id(new_render.id);
-                viewer.active_render = Some(new_render.clone());
-                viewer.transformed_render = Some(new_render);
-                if let Some(active) = viewer.active_image.as_ref() {
-                    let meta = &active.metadata;
-                    let (eff_w, eff_h) = viewer
-                        .applied_transform()
-                        .effective_dimensions(meta.width, meta.height);
-                    if viewer.viewport.fit_mode == FitMode::FitToWindow {
-                        viewer.sync_fit_for_dimensions(eff_w, eff_h);
-                    }
-                }
-                cx.notify();
-            });
-        }));
+        let tx = self.bg_tx.clone();
+        let ctx_wake = ctx.clone();
+        thread::Builder::new()
+            .name("lumina-transform".into())
+            .spawn(move || {
+                let render = build_transformed_render(&base_render, &delays, ticket.transform);
+                let _ = tx.send(BgEvent::TransformDone { ticket, render });
+                ctx_wake.request_repaint();
+            })
+            .ok();
     }
 
-    pub fn update_canvas_bounds(&mut self, bounds: Bounds<Pixels>) {
-        self.canvas_bounds = bounds;
-        if self.viewport.fit_mode == FitMode::FitToWindow {
-            if let Some(active) = self.active_image.as_ref() {
-                let meta = &active.metadata;
-                let (eff_w, eff_h) = self
-                    .applied_transform()
-                    .effective_dimensions(meta.width, meta.height);
-                self.sync_fit_for_dimensions(eff_w, eff_h);
-            }
-        }
-    }
-
-    fn effective_canvas_size(&self) -> (f32, f32) {
-        let w = f32::from(self.canvas_bounds.size.width).max(200.0);
-        let h = f32::from(self.canvas_bounds.size.height).max(200.0);
-        let right_inset = if self.show_info_panel { 326.0 } else { 0.0 };
-        ((w - right_inset).max(120.0), h)
-    }
-
-    fn sync_fit_for_dimensions(&mut self, img_w: u32, img_h: u32) {
-        if f32::from(self.canvas_bounds.size.width) > 10.0
-            && f32::from(self.canvas_bounds.size.height) > 10.0
+    pub fn toggle_animation(&mut self) {
+        if self
+            .active_image
+            .as_ref()
+            .is_some_and(|a| a.metadata.is_animated)
         {
-            let (vw, vh) = self.effective_canvas_size();
-            self.viewport.set_fit(img_w as f32, img_h as f32, vw, vh);
+            self.animation_playing = !self.animation_playing;
+            self.last_frame_advance = Instant::now();
         } else {
-            self.viewport.fit_mode = FitMode::FitToWindow;
-            self.viewport.pan_x = 0.0;
-            self.viewport.pan_y = 0.0;
+            self.fit_to_window();
         }
     }
 
-    // ---- Navigation ----
-
-    pub fn next_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.navigator.next() {
-            self.load_image(path, window, cx);
-        }
-    }
-
-    pub fn prev_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.navigator.prev() {
-            self.load_image(path, window, cx);
-        }
-    }
-
-    pub fn first_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.navigator.first() {
-            self.load_image(path, window, cx);
-        }
-    }
-
-    pub fn last_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.navigator.last() {
-            self.load_image(path, window, cx);
-        }
-    }
-
-    // ---- Viewport & Transform ----
-
-    pub fn fit_to_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(active) = self.active_image.as_ref() {
-            let meta = &active.metadata;
-            let (eff_w, eff_h) = self
-                .applied_transform()
-                .effective_dimensions(meta.width, meta.height);
-            self.sync_fit_for_dimensions(eff_w, eff_h);
-            cx.notify();
-        }
-    }
-
-    pub fn set_actual_size(&mut self, cx: &mut Context<Self>) {
-        if self.active_image.is_some() {
-            self.viewport.set_actual_size();
-            self.show_toast("100% 原始尺寸", cx);
-            cx.notify();
-        }
-    }
-
-    pub fn toggle_fit_or_actual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewport.fit_mode == FitMode::ActualSize {
-            self.fit_to_window(window, cx);
-            self.show_toast("适应窗口", cx);
-        } else {
-            self.set_actual_size(cx);
-        }
-    }
-
-    pub fn zoom_step(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
-        if self.active_image.is_some() {
-            self.viewport.zoom_step(zoom_in);
-            cx.notify();
-        }
-    }
-
-    pub fn rotate_cw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_image.is_some() {
-            let mut next = self.desired_transform();
-            next.rotation = next.rotation.rotate_cw();
-            self.request_transform_change(next, window, cx);
-        }
-    }
-
-    pub fn rotate_ccw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_image.is_some() {
-            let mut next = self.desired_transform();
-            next.rotation = next.rotation.rotate_ccw();
-            self.request_transform_change(next, window, cx);
-        }
-    }
-
-    pub fn flip_horizontal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_image.is_some() {
-            let mut next = self.desired_transform();
-            next.flip_h = !next.flip_h;
-            self.request_transform_change(next, window, cx);
-        }
-    }
-
-    pub fn flip_vertical(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_image.is_some() {
-            let mut next = self.desired_transform();
-            next.flip_v = !next.flip_v;
-            self.request_transform_change(next, window, cx);
-        }
-    }
-
-    pub fn toggle_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(active) = self.active_image.as_ref() {
-            if active.metadata.is_animated {
-                self.animation_playing = !self.animation_playing;
-                if self.animation_playing {
-                    self.start_animation_loop(window, cx);
-                    self.show_toast("继续播放动图", cx);
-                } else {
-                    self.animation_task = None;
-                    self.show_toast("已暂停动图", cx);
-                }
-                cx.notify();
-                return;
-            }
-        }
-        // For static images, Space resets view to Fit
-        self.fit_to_window(window, cx);
-    }
-
-    // ---- Appearance & Panels ----
-
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme_mode = self.theme_mode.toggle();
-        self.config.dark_mode = self.theme_mode == ThemeMode::Dark;
-        self.config.save();
-        cx.notify();
-    }
-
-    pub fn toggle_checkerboard(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_checkerboard(&mut self) {
         self.show_checkerboard = !self.show_checkerboard;
         self.config.show_checkerboard = self.show_checkerboard;
         self.config.save();
-        self.show_toast(
-            if self.show_checkerboard {
-                "透明棋盘格：开启"
-            } else {
-                "透明棋盘格：关闭"
-            },
-            cx,
-        );
-        cx.notify();
     }
 
-    pub fn toggle_info_panel(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.theme_mode = self.theme_mode.toggle();
+        self.config.dark_mode = self.theme_mode == ThemeMode::Dark;
+        self.config.save();
+        apply_egui_theme(ctx, self.theme_mode);
+        if let Some(h) = self.hwnd {
+            windows_integration::apply_win11_window_style(h, self.theme_mode == ThemeMode::Dark);
+        }
+    }
+
+    pub fn toggle_info_panel(&mut self) {
         self.show_info_panel = !self.show_info_panel;
         self.config.show_info_panel = self.show_info_panel;
         self.config.save();
-        if self.show_info_panel {
-            self.chrome_visible = true;
-        }
         if self.viewport.fit_mode == FitMode::FitToWindow {
-            if let Some(active) = self.active_image.as_ref() {
-                let meta = &active.metadata;
-                let (eff_w, eff_h) = self
-                    .applied_transform()
-                    .effective_dimensions(meta.width, meta.height);
-                self.sync_fit_for_dimensions(eff_w, eff_h);
-            }
+            self.fit_to_window();
         }
-        cx.notify();
     }
 
-    pub fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.toggle_fullscreen();
-        cx.notify();
+    pub fn toggle_sort_menu(&mut self) {
+        self.show_sort_menu = !self.show_sort_menu;
+        self.bump_chrome_activity();
     }
 
-    // ---- Windows System Integration ----
+    pub fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!is_fs));
+    }
 
-    pub fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial_dir = self.navigator.directory.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move { windows_integration::pick_image_file(initial_dir.as_deref()) })
-                .await;
-            if let Some(path) = picked {
-                let _ = this.update_in(cx, |viewer, window, cx| {
-                    viewer.open_path(&path, window, cx);
-                });
+    pub fn toggle_fast_standby(&mut self) {
+        self.fast_standby = !self.fast_standby;
+        self.config.fast_standby = self.fast_standby;
+        self.config.save();
+        if self.fast_standby {
+            if self.tray_handle.is_none() {
+                if let Some(tx) = self.ipc_tx.as_ref() {
+                    self.tray_handle = Some(TrayHandle::spawn(tx.clone()));
+                }
             }
-        })
-        .detach();
+            self.show_toast("⚡ 秒开常驻：开启（关闭窗口缩入托盘，Ctrl+Q 彻底退出）");
+        } else {
+            self.tray_handle = None;
+            self.show_toast("⚡ 秒开常驻：关闭（关闭窗口将直接退出程序）");
+        }
     }
 
-    pub fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial_dir = self.navigator.directory.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async move { windows_integration::pick_folder(initial_dir.as_deref()) })
-                .await;
-            if let Some(path) = picked {
-                let _ = this.update_in(cx, |viewer, window, cx| {
-                    viewer.open_path(&path, window, cx);
+    fn update_sort_options(&mut self, opts: SortOptions, ctx: &egui::Context) {
+        if let Some(dir) = self.navigator.directory.clone() {
+            self.config.set_sort_for_directory(&dir, opts);
+            self.config.save();
+        }
+        let anchor = self
+            .session
+            .requested_path
+            .clone()
+            .or_else(|| self.session.displayed_path.clone())
+            .or_else(|| self.navigator.current().cloned())
+            .or_else(|| self.navigator.directory.clone());
+
+        self.show_sort_menu = false;
+        let Some(anchor_path) = anchor else {
+            return;
+        };
+
+        self.dir_scan_generation = self.dir_scan_generation.wrapping_add(1);
+        let scan_gen = self.dir_scan_generation;
+        let tx = self.bg_tx.clone();
+        let ctx_wake = ctx.clone();
+        thread::Builder::new()
+            .name("lumina-resort".into())
+            .spawn(move || {
+                let mut nav = FolderNavigator::default();
+                let _ = nav.open_path_with_sort(&anchor_path, opts);
+                let _ = tx.send(BgEvent::DirScanDone {
+                    scan_gen,
+                    nav,
+                    first_target: None,
+                    from_directory_open: false,
                 });
-            }
-        })
-        .detach();
+                ctx_wake.request_repaint();
+            })
+            .ok();
+        self.show_toast(format!(
+            "已切换排序：{}",
+            opts.short_label(opts.sync_explorer)
+        ));
     }
 
-    pub fn copy_current_image(&mut self, cx: &mut Context<Self>) {
+    pub fn set_sort_field(&mut self, field: SortField, ctx: &egui::Context) {
+        let mut opts = self.navigator.sort_options;
+        opts.field = field;
+        if self.navigator.synced_from_explorer {
+            opts.sync_explorer = false;
+        }
+        self.update_sort_options(opts, ctx);
+    }
+
+    pub fn set_sort_direction(&mut self, dir: SortDirection, ctx: &egui::Context) {
+        let mut opts = self.navigator.sort_options;
+        opts.direction = dir;
+        if self.navigator.synced_from_explorer {
+            opts.sync_explorer = false;
+        }
+        self.update_sort_options(opts, ctx);
+    }
+
+    pub fn set_group_by_date(&mut self, group: bool, ctx: &egui::Context) {
+        let mut opts = self.navigator.sort_options;
+        opts.group_by_date = group;
+        if self.navigator.synced_from_explorer {
+            opts.sync_explorer = false;
+        }
+        self.update_sort_options(opts, ctx);
+    }
+
+    pub fn toggle_sync_explorer(&mut self, ctx: &egui::Context) {
+        let mut opts = self.navigator.sort_options;
+        opts.sync_explorer = !opts.sync_explorer;
+        self.update_sort_options(opts, ctx);
+    }
+
+    pub fn open_file_dialog(&mut self, ctx: &egui::Context) {
+        let initial_dir = self.navigator.directory.clone();
+        let tx = self.bg_tx.clone();
+        let ctx_wake = ctx.clone();
+        thread::Builder::new()
+            .name("lumina-pick-file".into())
+            .spawn(move || {
+                if let Some(p) = windows_integration::pick_image_file(initial_dir.as_deref()) {
+                    let _ = tx.send(BgEvent::DialogPicked(p));
+                    ctx_wake.request_repaint();
+                }
+            })
+            .ok();
+    }
+
+    pub fn open_folder_dialog(&mut self, ctx: &egui::Context) {
+        let initial_dir = self.navigator.directory.clone();
+        let tx = self.bg_tx.clone();
+        let ctx_wake = ctx.clone();
+        thread::Builder::new()
+            .name("lumina-pick-folder".into())
+            .spawn(move || {
+                if let Some(p) = windows_integration::pick_folder(initial_dir.as_deref()) {
+                    let _ = tx.send(BgEvent::DialogPicked(p));
+                    ctx_wake.request_repaint();
+                }
+            })
+            .ok();
+    }
+
+    pub fn copy_current_image(&mut self) {
         if self.actionable_displayed_path().is_none() {
             return;
         }
@@ -1517,53 +1607,48 @@ impl ImageViewer {
             return;
         };
         match windows_integration::copy_image_to_clipboard(w as usize, h as usize, &rgba) {
-            Ok(()) => self.show_toast("已复制图片到剪贴板", cx),
-            Err(e) => self.show_toast(e, cx),
+            Ok(()) => self.show_toast("已复制图片到剪贴板"),
+            Err(e) => self.show_toast(e),
         }
     }
 
-    pub fn copy_current_path(&mut self, cx: &mut Context<Self>) {
+    pub fn copy_current_path(&mut self) {
         let Some(path) = self.actionable_displayed_path().map(Path::to_path_buf) else {
             return;
         };
         match windows_integration::copy_text_to_clipboard(&path.display().to_string()) {
-            Ok(()) => self.show_toast("已复制文件路径", cx),
-            Err(e) => self.show_toast(e, cx),
+            Ok(()) => self.show_toast("已复制文件路径"),
+            Err(e) => self.show_toast(e),
         }
     }
 
-    pub fn reveal_in_explorer(&mut self, cx: &mut Context<Self>) {
+    pub fn reveal_in_explorer(&mut self) {
         let Some(path) = self.actionable_displayed_path().map(Path::to_path_buf) else {
             return;
         };
         if let Err(e) = windows_integration::reveal_in_explorer(&path) {
-            self.show_toast(e, cx);
+            self.show_toast(e);
         }
     }
 
-    pub fn set_as_wallpaper(&mut self, cx: &mut Context<Self>) {
+    pub fn set_as_wallpaper(&mut self) {
         let Some(path) = self.actionable_displayed_path().map(Path::to_path_buf) else {
             return;
         };
         match windows_integration::set_as_desktop_wallpaper(&path) {
-            Ok(()) => self.show_toast("已设为 Windows 桌面壁纸", cx),
-            Err(e) => self.show_toast(e, cx),
+            Ok(()) => self.show_toast("已设为 Windows 桌面壁纸"),
+            Err(e) => self.show_toast(e),
         }
     }
 
-    pub fn open_default_apps(&mut self, cx: &mut Context<Self>) {
+    pub fn open_default_apps(&mut self) {
         match windows_integration::open_windows_default_apps() {
-            Ok(()) => self.show_toast("已注册到系统打开方式，并打开默认应用设置", cx),
-            Err(e) => self.show_toast(e, cx),
+            Ok(()) => self.show_toast("已注册到系统打开方式，并打开默认应用设置"),
+            Err(e) => self.show_toast(e),
         }
     }
 
-    pub fn delete_current_to_recycle_bin(
-        &mut self,
-        key_is_held: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn delete_current_to_recycle_bin(&mut self, key_is_held: bool, ctx: &egui::Context) {
         if self.active_image.is_none() {
             return;
         }
@@ -1574,255 +1659,290 @@ impl ImageViewer {
         ) {
             Ok(outcome) => {
                 self.transform_tracker.reset();
-                self.load_task = None;
-                self.transform_task = None;
-                self.animation_task = None;
-                for old in self.cache.remove_path(&outcome.deleted_path) {
-                    cx.drop_image(old, Some(window));
-                }
+                self.active_load = None;
+                let removed = self.cache.remove_path(&outcome.deleted_path);
+                self.drop_evicted_textures(removed);
                 if let Some(old_tx) = self.transformed_render.take() {
-                    cx.drop_image(old_tx, Some(window));
+                    self.drop_gpu_textures_for(old_tx.id);
+                }
+                if let Some(old_act) = self.active_render.take() {
+                    self.drop_gpu_textures_for(old_act.id);
                 }
                 self.active_image = None;
-                self.active_render = None;
 
                 if let Some(next_path) = outcome.next_path {
-                    self.show_toast("已移至 Windows 回收站", cx);
-                    self.load_image(next_path, window, cx);
+                    self.show_toast("已移至 Windows 回收站");
+                    self.load_image(next_path, ctx);
                 } else {
-                    window.set_window_title("Lumina Image Viewer");
-                    self.show_toast("已移至回收站（当前目录已空）", cx);
-                    cx.notify();
+                    ctx.send_viewport_cmd(ViewportCommand::Title(
+                        "Lumina Image Viewer".to_string(),
+                    ));
+                    self.show_toast("已移至回收站（当前目录已空）");
                 }
             }
             Err(DeleteError::Blocked(DeleteBlockReason::KeyHeldRepeat)) => {}
             Err(DeleteError::Blocked(DeleteBlockReason::StillLoading)) => {
-                self.show_toast("图片正在加载中，暂不可删除", cx);
+                self.show_toast("图片正在加载中，暂不可删除");
             }
             Err(DeleteError::Blocked(DeleteBlockReason::PaintFailed)) => {
-                self.show_toast("当前图片绘制失败，暂不可删除", cx);
+                self.show_toast("当前图片绘制失败，暂不可删除");
             }
             Err(DeleteError::Blocked(_)) => {}
-            Err(DeleteError::TrashFailed(e)) => self.show_toast(e, cx),
+            Err(DeleteError::TrashFailed(e)) => self.show_toast(e),
         }
     }
 
-    // ---- Canvas Pointer & Wheel Events ----
-
-    pub fn handle_canvas_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        window.focus(&self.focus_handle, cx);
-        if self.show_sort_menu {
-            self.show_sort_menu = false;
-        }
-        if event.click_count >= 2 {
-            self.toggle_fit_or_actual(window, cx);
-            return;
-        }
-        self.is_dragging = true;
-        self.drag_last_pos = Some(event.position);
-        cx.notify();
-    }
-
-    pub fn handle_canvas_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.is_dragging && event.dragging() {
-            if let Some(prev) = self.drag_last_pos {
-                let dx = f32::from(event.position.x) - f32::from(prev.x);
-                let dy = f32::from(event.position.y) - f32::from(prev.y);
-                self.viewport.pan_by(dx, dy);
-                self.drag_last_pos = Some(event.position);
-                cx.notify();
-            }
-        } else if self.is_dragging {
-            self.is_dragging = false;
-            self.drag_last_pos = None;
-            cx.notify();
-        }
-    }
-
-    pub fn handle_canvas_mouse_up(&mut self, cx: &mut Context<Self>) {
-        if self.is_dragging {
-            self.is_dragging = false;
-            self.drag_last_pos = None;
-            cx.notify();
-        }
-    }
-
-    pub fn handle_canvas_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        if self.active_image.is_none() {
-            return;
-        }
-        let delta_y = match event.delta {
-            ScrollDelta::Lines(p) => p.y,
-            ScrollDelta::Pixels(p) => f32::from(p.y) / 48.0,
-        };
-        if delta_y.abs() < 1e-4 {
-            return;
-        }
-
-        // Smooth exponential zoom anchored exactly at mouse cursor
-        let clamped = delta_y.clamp(-5.0, 5.0);
-        let factor = 1.14_f32.powf(clamped);
-        let (rel_x, rel_y) = self.cursor_relative_to_canvas_center(event.position);
-        self.viewport.zoom_around_cursor(factor, rel_x, rel_y);
-        cx.notify();
-    }
-
-    pub fn handle_canvas_pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
-        if self.active_image.is_none() || event.delta.abs() < 1e-4 {
-            return;
-        }
-        let factor = (1.0 + event.delta).clamp(0.5, 2.0);
-        let (rel_x, rel_y) = self.cursor_relative_to_canvas_center(event.position);
-        self.viewport.zoom_around_cursor(factor, rel_x, rel_y);
-        cx.notify();
-    }
-
-    fn cursor_relative_to_canvas_center(&self, pos: Point<Pixels>) -> (f32, f32) {
-        let (vw, vh) = self.effective_canvas_size();
-        let center_x = f32::from(self.canvas_bounds.origin.x) + vw * 0.5;
-        let center_y = f32::from(self.canvas_bounds.origin.y) + vh * 0.5;
-        (f32::from(pos.x) - center_x, f32::from(pos.y) - center_y)
-    }
-
-    // ---- Auto-hide Floating Chrome & Toasts ----
-
-    pub fn mark_chrome_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.chrome_hovered = hovered;
-        if hovered && !self.chrome_visible {
-            self.chrome_visible = true;
-            cx.notify();
-        }
-    }
-
-    fn bump_chrome_activity(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.chrome_visible {
-            self.chrome_visible = true;
-            cx.notify();
-        }
-        if self.active_image.is_none() || self.show_info_panel || self.show_sort_menu {
-            self.idle_task = None;
-            return;
-        }
-        self.idle_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2400))
-                .await;
-            let _ = this.update_in(cx, |viewer, _window, cx| {
-                if viewer.active_image.is_some()
-                    && !viewer.show_info_panel
-                    && !viewer.show_sort_menu
-                    && !viewer.chrome_hovered
-                    && !viewer.is_dragging
-                {
-                    viewer.chrome_visible = false;
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
-    pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_message = Some(msg.into());
-        cx.notify();
-        self.toast_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1900))
-                .await;
-            let _ = this.update(cx, |viewer, cx| {
-                viewer.toast_message = None;
-                cx.notify();
-            });
-        }));
+        self.toast_expires_at = Some(Instant::now() + Duration::from_millis(2400));
     }
 
-    // ---- Keyboard Shortcuts ----
+    pub fn bump_chrome_activity(&mut self) {
+        self.chrome_visible = true;
+        self.last_chrome_activity = Instant::now();
+    }
 
-    fn handle_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = event.keystroke.key.to_ascii_lowercase();
-        let ctrl = event.keystroke.modifiers.control;
-        let shift = event.keystroke.modifiers.shift;
-        let is_held = event.is_held;
+    fn handle_keyboard_and_drops(&mut self, ctx: &egui::Context) {
+        // Drag-and-drop files / folders directly onto the window
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(first_path) = dropped.first().map(|f| f.path().to_path_buf()) {
+            self.open_path(&first_path, ctx);
+        }
 
-        match (ctrl, shift, key.as_str()) {
-            // File & Windows actions (ignore key-repeat while held)
-            (true, false, "o") if !is_held => self.open_file_dialog(window, cx),
-            (true, true, "o") if !is_held => self.open_folder_dialog(window, cx),
-            (true, false, "c") if !is_held => self.copy_current_image(cx),
-            (true, true, "c") if !is_held => self.copy_current_path(cx),
-            (true, false, "e") if !is_held => self.reveal_in_explorer(cx),
-            (true, false, "r") => self.rotate_cw(window, cx),
-            (true, false, "l") => self.rotate_ccw(window, cx),
-            (true, false, "=") | (true, false, "+") => self.zoom_step(true, cx),
-            (true, false, "-") => self.zoom_step(false, cx),
-            (true, false, "0") => self.fit_to_window(window, cx),
-            (true, false, "1") => self.set_actual_size(cx),
-            (true, false, "w") if !is_held => self.request_close_or_hide(window, cx),
-            (true, false, "q") if !is_held => self.quit_completely(window, cx),
+        // Keyboard shortcuts
+        let events = ctx.input(|i| i.events.clone());
+        for ev in events {
+            match ev {
+                Event::Copy => self.copy_current_image(),
+                Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    let ctrl = modifiers.ctrl || modifiers.command;
+                    let shift = modifiers.shift;
 
-            // Navigation
-            (false, _, "right") | (false, false, "d") | (false, _, "pagedown") => {
-                self.next_image(window, cx)
+                    match (ctrl, shift, key) {
+                        (true, false, Key::O) if !repeat => self.open_file_dialog(ctx),
+                        (true, true, Key::O) if !repeat => self.open_folder_dialog(ctx),
+                        (true, false, Key::C) if !repeat => self.copy_current_image(),
+                        (true, true, Key::C) if !repeat => self.copy_current_path(),
+                        (true, false, Key::E) if !repeat => self.reveal_in_explorer(),
+                        (true, false, Key::W) if !repeat => self.request_close_or_hide(ctx),
+                        (true, false, Key::Q) if !repeat => self.quit_completely(ctx),
+
+                        (false, _, Key::ArrowRight)
+                        | (false, false, Key::D)
+                        | (false, _, Key::PageDown) => self.next_image(ctx),
+                        (false, _, Key::ArrowLeft)
+                        | (false, false, Key::A)
+                        | (false, _, Key::PageUp) => self.prev_image(ctx),
+                        (false, _, Key::Home) => self.first_image(ctx),
+                        (false, _, Key::End) => self.last_image(ctx),
+
+                        (false, _, Key::Plus | Key::Equals) => self.zoom_step(true),
+                        (false, _, Key::Minus) => self.zoom_step(false),
+                        (false, false, Key::Num0 | Key::F) => self.fit_to_window(),
+                        (false, false, Key::Num1) => self.set_actual_size(),
+
+                        (false, false, Key::R) => self.rotate_cw(ctx),
+                        (false, true, Key::R) => self.rotate_ccw(ctx),
+                        (false, false, Key::H) if !repeat => self.flip_horizontal(ctx),
+                        (false, false, Key::V) if !repeat => self.flip_vertical(ctx),
+
+                        (false, false, Key::Space) if !repeat => self.toggle_animation(),
+
+                        (false, _, Key::F11) | (false, false, Key::Enter) if !repeat => {
+                            self.toggle_fullscreen(ctx)
+                        }
+                        (false, false, Key::I) if !repeat => self.toggle_info_panel(),
+                        (false, false, Key::S) if !repeat => self.toggle_sort_menu(),
+                        (false, false, Key::T) if !repeat => self.toggle_checkerboard(),
+                        (false, false, Key::L) if !repeat => self.toggle_theme(ctx),
+                        (false, false, Key::Delete) => {
+                            self.delete_current_to_recycle_bin(repeat, ctx)
+                        }
+                        (false, _, Key::Escape) => {
+                            if self.show_sort_menu {
+                                self.show_sort_menu = false;
+                            } else if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                            } else if self.show_info_panel {
+                                self.toggle_info_panel();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
-            (false, _, "left") | (false, false, "a") | (false, _, "pageup") => {
-                self.prev_image(window, cx)
+        }
+    }
+
+    fn tick_timers(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+
+        // 1. Toast auto-expire
+        if let Some(exp) = self.toast_expires_at {
+            if now >= exp {
+                self.toast_message = None;
+                self.toast_expires_at = None;
+            } else {
+                ctx.request_repaint_after(exp.saturating_duration_since(now));
             }
-            (false, _, "home") => self.first_image(window, cx),
-            (false, _, "end") => self.last_image(window, cx),
+        }
 
-            // Zoom & Fit
-            (false, _, "=") | (false, _, "+") => self.zoom_step(true, cx),
-            (false, _, "-") => self.zoom_step(false, cx),
-            (false, false, "0") | (false, false, "f") => self.fit_to_window(window, cx),
-            (false, false, "1") => self.set_actual_size(cx),
-
-            // Rotate & Flip
-            (false, false, "r") => self.rotate_cw(window, cx),
-            (false, true, "r") => self.rotate_ccw(window, cx),
-            (false, false, "h") if !is_held => self.flip_horizontal(window, cx),
-            (false, false, "v") if !is_held => self.flip_vertical(window, cx),
-
-            // Animation / Reset
-            (false, false, "space") if !is_held => self.toggle_animation(window, cx),
-
-            // Fullscreen / UI Toggles
-            (false, _, "f11") | (false, false, "enter") if !is_held => {
-                self.toggle_fullscreen(window, cx)
+        // 2. Loading badge delayed reveal (only after 120ms so fast switches never flash)
+        if self.session.is_loading && self.active_image.is_some() && !self.show_loading_badge {
+            if let Some(started) = self.load_started_at {
+                let elapsed = now.saturating_duration_since(started);
+                if elapsed >= Duration::from_millis(120) {
+                    self.show_loading_badge = true;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(120) - elapsed);
+                }
             }
-            (false, false, "i") if !is_held => self.toggle_info_panel(cx),
-            (false, false, "s") if !is_held => self.toggle_sort_menu(cx),
-            (false, false, "t") if !is_held => self.toggle_checkerboard(cx),
-            (false, false, "l") if !is_held => self.toggle_theme(cx),
-            (false, false, "delete") => self.delete_current_to_recycle_bin(is_held, window, cx),
-            (false, _, "escape") => {
-                if self.show_sort_menu {
-                    self.show_sort_menu = false;
-                    cx.notify();
-                } else if window.is_fullscreen() {
-                    window.toggle_fullscreen();
-                    cx.notify();
-                } else if self.show_info_panel {
-                    self.toggle_info_panel(cx);
+        }
+
+        // 3. Auto-hide chrome after 2.2s of pointer inactivity
+        let cur_pos = ctx.input(|i| i.pointer.hover_pos());
+        if cur_pos != self.last_pointer_pos {
+            self.last_pointer_pos = cur_pos;
+            if cur_pos.is_some() {
+                self.bump_chrome_activity();
+            }
+        }
+        if self.chrome_visible
+            && self.active_image.is_some()
+            && !self.chrome_hovered
+            && !self.show_info_panel
+            && !self.show_sort_menu
+        {
+            let idle = now.saturating_duration_since(self.last_chrome_activity);
+            let hide_after = Duration::from_millis(2200);
+            if idle >= hide_after {
+                self.chrome_visible = false;
+            } else {
+                ctx.request_repaint_after(hide_after - idle);
+            }
+        }
+
+        // 4. Animated GIF / WebP frame advancement
+        if self.standby == StandbyPhase::Visible && self.animation_playing {
+            if let Some(active) = self.active_image.as_ref() {
+                if active.metadata.is_animated && !active.frame_delays_ms.is_empty() {
+                    let count = active.frame_delays_ms.len();
+                    let delay_ms = active
+                        .frame_delays_ms
+                        .get(self.current_frame % count)
+                        .copied()
+                        .unwrap_or(80)
+                        .max(16);
+                    let delay = Duration::from_millis(delay_ms as u64);
+                    let elapsed = now.saturating_duration_since(self.last_frame_advance);
+                    if elapsed >= delay {
+                        self.current_frame = (self.current_frame + 1) % count;
+                        self.last_frame_advance = now;
+                        ctx.request_repaint_after(delay);
+                    } else {
+                        ctx.request_repaint_after(delay - elapsed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for LuminaApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        ViewerPalette::for_mode(self.theme_mode).clear_color_rgba()
+    }
+
+    /// Runs before `ui()`, AND runs even when the window is hidden in tray standby whenever
+    /// `egui_ctx.request_repaint()` is triggered by IPC, Tray, or background workers!
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Handle native OS close button / Alt+F4
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.request_close_or_hide(ctx);
+        }
+
+        // Drain IPC BEFORE finalizing HidingAfterSwap so a rapid close+reopen (e.g. 10ms)
+        // cancels the pending hide and smoothly wakes the new image instead.
+        self.drain_ipc(ctx);
+
+        // Complete hide AFTER blank frame has swapped into OpenGL surface
+        if self.standby == StandbyPhase::HidingAfterSwap {
+            self.standby = StandbyPhase::Hidden;
+            if let Some(hwnd) = self.hwnd {
+                windows_integration::hide_window_hwnd(hwnd);
+                windows_integration::set_window_cloaked(hwnd, false);
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            windows_integration::trim_process_working_set();
+        }
+
+        // Process async decode futures and background worker events
+        self.poll_async_loads(ctx);
+        self.drain_bg_events(ctx);
+
+        // Handle standby wake fallback & post-swap uncloak
+        match self.standby {
+            StandbyPhase::WakingDecodeWait {
+                was_hidden,
+                started,
+            } => {
+                if started.elapsed() >= Duration::from_millis(180) {
+                    self.blank_for_standby = false;
+                    if self.session.is_loading {
+                        self.show_loading_badge = true;
+                    }
+                    let rev = self.bump_visual_revision();
+                    self.begin_cloaked_reveal(was_hidden, rev, ctx);
+                }
+            }
+            StandbyPhase::WakingPaintCloaked {
+                target_rev,
+                painted_once,
+                started,
+            } => {
+                if painted_once && self.rendered_revision >= target_rev {
+                    crate::startup_prof::mark("uncloak_after_painted");
+                    self.finish_reveal_uncloak_and_focus(ctx);
+                } else if started.elapsed() >= Duration::from_millis(150) {
+                    crate::startup_prof::mark("uncloak_timeout_150ms");
+                    self.finish_reveal_uncloak_and_focus(ctx);
+                } else {
+                    ctx.request_repaint();
                 }
             }
             _ => {}
         }
     }
-}
 
-impl Render for ImageViewer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.rendered_revision
-            .store(self.visual_revision, Ordering::Release);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Track window inner size for config persistence
+        if !ctx.input(|i| {
+            i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)
+        }) {
+            let sz = ctx.content_rect().size();
+            if sz.x >= 640.0 && sz.y >= 440.0 {
+                self.last_window_size = (sz.x, sz.y);
+            }
+        }
+
+        // Reset per-frame hover flag before overlays update it
+        self.chrome_hovered = false;
+
+        // Keyboard shortcuts & drag-and-drop (skip while blanking for standby)
+        if !self.blank_for_standby {
+            self.handle_keyboard_and_drops(&ctx);
+            self.tick_timers(&ctx);
+        }
+
         let palette = ViewerPalette::for_mode(self.theme_mode);
         let show_chrome = !self.blank_for_standby
             && (self.chrome_visible
@@ -1830,60 +1950,55 @@ impl Render for ImageViewer {
                 || self.show_info_panel
                 || self.show_sort_menu);
 
-        div()
-            .id("lumina-root")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .relative()
-            .overflow_hidden()
-            .bg(palette.canvas_bg)
-            .text_color(palette.text_primary)
-            .font_family("Segoe UI")
-            .on_key_down(cx.listener(|this, event, window, cx| {
-                this.handle_key_down(event, window, cx);
-            }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                // Reset chrome_hovered when moving over central canvas area
-                let y = f32::from(event.position.y);
-                let h = f32::from(window.viewport_size().height);
-                if y > 52.0 && y < h - 84.0 {
-                    this.chrome_hovered = false;
-                }
-                this.bump_chrome_activity(window, cx);
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if let Some(first) = paths.paths().first() {
-                    this.open_path(first, window, cx);
-                }
-            }))
-            // Layer 1: Edge-to-edge GPU image viewport (or welcome / error state)
-            .child(render_canvas_layer(self, &palette, cx))
-            // Layer 2: Floating translucent edge navigation arrows (direct absolute children so
-            // `top_1_2()` centers vertically against `lumina-root` instead of below the canvas)
-            .when(
-                show_chrome && self.navigator.len() > 1 && self.active_image.is_some(),
-                |el| {
-                    el.child(render_prev_nav_arrow(&palette, cx))
-                        .child(render_next_nav_arrow(self, &palette, cx))
-                },
-            )
-            // Layer 3: Custom borderless floating titlebar
-            .when(show_chrome, |el| {
-                el.child(render_titlebar(self, &palette, window, cx))
-            })
-            // Layer 3.5: Floating sort & group popover menu
-            .when(self.show_sort_menu && self.active_image.is_some(), |el| {
-                el.child(render_sort_menu(self, &palette, cx))
-            })
-            // Layer 4: Collapsible EXIF & metadata drawer
-            .when(self.show_info_panel && self.active_image.is_some(), |el| {
-                el.child(render_info_panel(self, &palette, cx))
-            })
-            // Layer 5: Floating translucent bottom dock toolbar
-            .when(show_chrome, |el| {
-                el.child(render_bottom_dock(self, &palette, cx))
-            })
-            // Layer 6: Toast notification overlay
-            .child(render_toast(self, &palette))
+        // Layer 1: Full-viewport edge-to-edge canvas (zero margins)
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(palette.canvas_bg))
+            .show(ui, |ui| {
+                render_canvas_layer(self, ui, &palette);
+            });
+
+        // Layer 2–6: Floating translucent overlays
+        if show_chrome {
+            render_side_nav_arrows(self, &ctx, &palette);
+            render_titlebar(self, &ctx, &palette);
+            render_bottom_dock(self, &ctx, &palette);
+        }
+        if !self.blank_for_standby {
+            render_sort_menu(self, &ctx, &palette);
+            render_info_panel(self, &ctx, &palette);
+            render_toast(self, &ctx, &palette);
+            handle_borderless_window_resize(&ctx);
+        }
+
+        // Mark current visual revision as rendered into OpenGL backbuffer
+        self.rendered_revision = self.visual_revision;
+
+        // Advance standby swap transitions right after this frame renders
+        match self.standby {
+            StandbyPhase::HidingBlankFrame => {
+                self.standby = StandbyPhase::HidingAfterSwap;
+                ctx.request_repaint();
+            }
+            StandbyPhase::WakingPaintCloaked {
+                target_rev,
+                painted_once: false,
+                started,
+            } if self.rendered_revision >= target_rev => {
+                crate::startup_prof::mark("ui_painted_cloaked_rev");
+                self.standby = StandbyPhase::WakingPaintCloaked {
+                    target_rev,
+                    painted_once: true,
+                    started,
+                };
+                ctx.request_repaint();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tray_handle = None;
+        self.gpu_textures.clear();
+        self.save_window_size_if_valid();
     }
 }

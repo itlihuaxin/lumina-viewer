@@ -99,18 +99,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use gpui::{
-    App, Bounds, QuitMode, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, prelude::*, px, size,
-};
-
 use crate::config::AppConfig;
 use crate::folder::{FolderNavigator, strip_verbatim_prefix};
 use crate::image_engine::LoadedImage;
 use crate::image_engine::budget::{DecodeBudget, DecodeRole, InflightBudget};
 use crate::image_engine::decode::estimate_decoded_frame_bytes;
 use crate::image_engine::loader::{LoadKey, run_blocking_preload};
-use crate::ui::{ImageViewer, StartupPreload};
+use crate::ui::{LuminaApp, StartupPreload};
 use crate::windows_integration::{IpcCommand, async_channel};
 
 struct CliArgs {
@@ -148,7 +143,7 @@ fn parse_cli_args() -> CliArgs {
 }
 
 /// Starts decoding the initial image AND scanning its directory at T=0ms on background OS threads
-/// so they run completely in parallel with GPUI's DirectWrite + DirectX 11 initialization.
+/// so they run completely in parallel with OpenGL / winit window initialization.
 fn start_parallel_preload(
     initial_path: &Path,
     config: &AppConfig,
@@ -201,6 +196,19 @@ fn start_parallel_preload(
     })
 }
 
+fn load_embedded_window_icon() -> Option<egui::IconData> {
+    const ICON_BYTES: &[u8] = include_bytes!("../assets/app-icon.ico");
+    let img = image::load_from_memory_with_format(ICON_BYTES, image::ImageFormat::Ico)
+        .ok()?
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() {
     startup_prof::init();
     let cli = parse_cli_args();
@@ -210,7 +218,7 @@ fn main() {
         return;
     }
 
-    // Single-instance reuse: double-clicking another image wakes & loads into the warm instance (<50ms!)
+    // Single-instance reuse: double-clicking another image wakes & loads into the warm instance!
     if !cli.new_window
         && windows_integration::try_forward_to_existing_instance(cli.target_path.as_deref())
     {
@@ -223,10 +231,10 @@ fn main() {
     let init_h = config.window_height.clamp(520.0, 1400.0);
     let initial_path = cli.target_path;
 
-    // Shared in-flight decode budget passed to both T=0ms startup preload and ImageViewer
+    // Shared in-flight decode budget passed to both T=0ms startup preload and LuminaApp
     let inflight_budget = InflightBudget::new(DecodeBudget::default());
 
-    // Kick off image decode & directory scan immediately at T=0ms before GPUI initializes D3D11!
+    // Kick off image decode & directory scan immediately at T=0ms before OpenGL/winit initializes!
     let preload = initial_path
         .as_deref()
         .and_then(|p| start_parallel_preload(p, &config, inflight_budget.clone()));
@@ -239,60 +247,43 @@ fn main() {
         None
     };
 
-    startup_prof::mark("before_gpui_application");
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx: &mut App| {
-            startup_prof::mark("inside_app_run");
-            let bounds = Bounds::centered(None, size(px(init_w), px(init_h)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Lumina Image Viewer".into()),
-                    appears_transparent: true,
-                    traffic_light_position: None,
-                }),
-                window_min_size: Some(size(px(640.0), px(440.0))),
-                window_background: WindowBackgroundAppearance::Opaque,
-                focus: true,
-                show: true,
-                is_resizable: true,
-                is_minimizable: true,
-                app_id: Some("LuminaViewer".to_string()),
-                ..Default::default()
-            };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Lumina Image Viewer")
+        .with_app_id("LuminaViewer")
+        .with_inner_size([init_w, init_h])
+        .with_min_inner_size([640.0, 440.0])
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_drag_and_drop(true);
+    if let Some(icon) = load_embedded_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
 
-            let opening = cx.open_window(options, move |window, cx| {
-                startup_prof::mark("inside_open_window_cb");
-                let entity = cx.new(|cx| {
-                    ImageViewer::new(
-                        initial_path,
-                        preload,
-                        inflight_budget,
-                        ipc_channel,
-                        config,
-                        window,
-                        cx,
-                    )
-                });
-                let weak_for_close = entity.downgrade();
-                window.on_window_should_close(cx, move |window, cx| {
-                    weak_for_close
-                        .update(cx, |viewer, cx| {
-                            viewer.handle_window_should_close(window, cx)
-                        })
-                        .unwrap_or(true)
-                });
-                startup_prof::mark("after_image_viewer_new");
-                entity
-            });
+    let native_options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        centered: true,
+        system_font_fallback: true,
+        clipboard_shortcuts: false,
+        ..Default::default()
+    };
 
-            cx.spawn(async move |cx| {
-                if let Err(err) = opening.await {
-                    eprintln!("无法打开 Lumina 窗口: {err:?}");
-                    cx.update(|cx| cx.quit());
-                }
-            })
-            .detach();
-        });
+    startup_prof::mark("before_eframe_run");
+    if let Err(err) = eframe::run_native(
+        "Lumina Image Viewer",
+        native_options,
+        Box::new(move |cc| {
+            startup_prof::mark("inside_eframe_creator");
+            Ok(Box::new(LuminaApp::new(
+                cc,
+                initial_path,
+                preload,
+                inflight_budget,
+                ipc_channel,
+                config,
+            )))
+        }),
+    ) {
+        eprintln!("无法启动 Lumina Image Viewer: {err}");
+    }
 }

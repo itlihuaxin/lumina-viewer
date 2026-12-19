@@ -296,6 +296,7 @@ impl FolderNavigator {
     }
 
     /// Re-sorts the current folder in-place while preserving the currently viewed image.
+    #[allow(dead_code)]
     pub fn apply_sort(&mut self, sort_options: SortOptions) {
         self.sort_options = sort_options;
         let current_path = self.current().cloned();

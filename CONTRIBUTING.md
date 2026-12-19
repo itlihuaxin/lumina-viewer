@@ -31,7 +31,7 @@ src/
 ├── folder/                 # 目录扫描、排序与图片列表管理
 ├── image_engine/           # 后台多线程解码、LRU 缓存、相邻预取、动图/SVG 与 EXIF 元数据
 ├── model/                  # 视图状态与核心数据模型
-├── ui/                     # GPUI 界面组件（画布交互、自绘标题栏、悬浮控制栏、信息面板、主题）
+├── ui/                     # egui 界面组件（画布交互、自绘标题栏、悬浮控制栏、信息面板、主题）
 └── windows_integration/    # 单实例命名管道 IPC、回收站、资源管理器定位、壁纸设置等 Win32 集成
 scripts/
 ├── install-default-viewer.ps1    # HKCU 文件关联注册脚本（免管理员权限）

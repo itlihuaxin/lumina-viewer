@@ -23,7 +23,7 @@ pub struct DecodeBudget {
     pub max_concurrent_prefetches: usize,
     /// Single-entry cap for background prefetches (larger files skip prefetch and load on demand).
     pub max_prefetch_entry_bytes: usize,
-    /// Maximum GPU texture edge supported by GPUI's D3D11 sprite atlas (16384 px).
+    /// Maximum safe GPU texture edge supported across desktop OpenGL/D3D backends (16384 px).
     pub max_texture_edge: u32,
 }
 

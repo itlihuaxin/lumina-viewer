@@ -241,6 +241,48 @@ impl<T> Drop for AcquireBudgetOrCancel<'_, T> {
     }
 }
 
+/// Minimal pure-std single-future executor using `thread::park` for background worker threads.
+/// Used by both production decode workers and multi-threaded regression tests so async budget
+/// waits (`AcquireBudgetOrCancel`, `AcquirePermitFuture`) block worker threads cleanly with
+/// event-driven wakeups and zero external runtime overhead.
+pub fn block_on_simple<F: Future>(fut: F) -> F::Output {
+    use std::task::{RawWaker, RawWakerVTable};
+    use std::thread;
+    use std::time::Duration;
+
+    struct ThreadWake(thread::Thread);
+    fn wake_arc(data: *const ()) {
+        let arc = unsafe { Arc::from_raw(data as *const ThreadWake) };
+        arc.0.unpark();
+    }
+    fn wake_ref(data: *const ()) {
+        let arc = unsafe { Arc::from_raw(data as *const ThreadWake) };
+        arc.0.unpark();
+        std::mem::forget(arc);
+    }
+    fn clone_arc(data: *const ()) -> RawWaker {
+        let arc = unsafe { Arc::from_raw(data as *const ThreadWake) };
+        let cloned = arc.clone();
+        std::mem::forget(arc);
+        RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+    }
+    fn drop_arc(data: *const ()) {
+        unsafe { drop(Arc::from_raw(data as *const ThreadWake)) };
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_arc, wake_arc, wake_ref, drop_arc);
+
+    let tw = Arc::new(ThreadWake(thread::current()));
+    let waker = unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(tw) as *const (), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => thread::park_timeout(Duration::from_millis(200)),
+        }
+    }
+}
+
 /// Runs a foreground decode job under strict `InflightBudget` admission:
 /// never invokes `decode_fn` without holding a real `BudgetPermit`, aborts cleanly before
 /// decoding if all waiters drop while queued, and guarantees producer-owned inflight cleanup.
@@ -600,10 +642,9 @@ impl<T: Clone> LoadCoordinator<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image_engine::ImageCache;
+    use crate::image_engine::{ImageCache, RenderFrameData, RenderFrames};
     use crate::model::ImageMetadata;
-    use gpui::RenderImage;
-    use image::{Delay, Frame, RgbaImage};
+    use image::RgbaImage;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{RawWaker, RawWakerVTable};
 
@@ -638,7 +679,6 @@ mod tests {
         let side = ((bytes / 4) as f64).sqrt().ceil().max(1.0) as u32;
         let rgba = RgbaImage::new(side, side);
         let actual = rgba.as_raw().len();
-        let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(16, 1));
         crate::image_engine::LoadedImage {
             metadata: ImageMetadata {
                 path: PathBuf::from(path),
@@ -657,7 +697,12 @@ mod tests {
                 preview_note: None,
             },
             frame_delays_ms: vec![0],
-            base_render: Arc::new(RenderImage::new(smallvec::smallvec![frame])),
+            base_render: Arc::new(RenderFrames::from_frames(vec![RenderFrameData {
+                width: side,
+                height: side,
+                rgba: Arc::from(rgba.into_raw()),
+                delay_ms: 16,
+            }])),
             estimated_bytes: actual,
         }
     }

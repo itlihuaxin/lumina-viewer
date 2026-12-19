@@ -3,21 +3,24 @@ name = "lumina-viewer"
 version = "0.1.0"
 edition = "2024"
 authors = ["itlihuaxin"]
-description = "A fast, modern GPU-accelerated Windows image viewer built with Rust and GPUI"
+description = "A fast, modern GPU-accelerated Windows image viewer built with Rust and egui"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/itlihuaxin/lumina-viewer"
-keywords = ["image-viewer", "gpui", "windows", "gpu", "rust"]
+keywords = ["image-viewer", "egui", "windows", "gpu", "rust"]
 categories = ["multimedia::images", "gui"]
 
 [dependencies]
-gpui = "0.3.0"
-gpui_platform = "0.3.0"
+eframe = { version = "0.38.1", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "system_fonts",
+] }
+egui = "0.38.1"
 image = { version = "0.25", default-features = true }
 resvg = "0.49"
 usvg = "0.49"
 kamadak-exif = "0.6"
-smallvec = "1.15"
 trash = "5"
 arboard = "3"
 rfd = "0.18"
@@ -38,9 +41,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",

@@ -20,10 +20,12 @@ pub enum IpcCommand {
 struct ChannelInner<T> {
     queue: VecDeque<T>,
     waker: Option<Waker>,
+    on_send: Option<Arc<dyn Fn() + Send + Sync>>,
     closed: bool,
 }
 
 /// Zero-dependency event-driven async channel (<0.1ms wakeup, replaces polling timers).
+/// Supports both Rust `Future` wakers and direct UI repaint callbacks (e.g. `egui::Context::request_repaint`).
 pub struct AsyncSender<T> {
     inner: Arc<Mutex<ChannelInner<T>>>,
 }
@@ -38,16 +40,19 @@ impl<T> Clone for AsyncSender<T> {
 
 impl<T> AsyncSender<T> {
     pub fn send(&self, value: T) -> bool {
-        let waker = {
+        let (waker, on_send) = {
             let mut g = self.inner.lock().unwrap();
             if g.closed {
                 return false;
             }
             g.queue.push_back(value);
-            g.waker.take()
+            (g.waker.take(), g.on_send.clone())
         };
         if let Some(w) = waker {
             w.wake();
+        }
+        if let Some(cb) = on_send {
+            cb();
         }
         true
     }
@@ -58,12 +63,26 @@ pub struct AsyncReceiver<T> {
 }
 
 impl<T> AsyncReceiver<T> {
+    #[allow(dead_code)]
     pub fn recv(&self) -> RecvFuture<'_, T> {
         RecvFuture { inner: &self.inner }
     }
 
     pub fn try_recv(&self) -> Option<T> {
         self.inner.lock().unwrap().queue.pop_front()
+    }
+
+    /// Registers a notification callback invoked whenever a new message arrives.
+    /// If messages are already queued, fires immediately so no early signal is lost.
+    pub fn set_on_send(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        let has_pending = {
+            let mut g = self.inner.lock().unwrap();
+            g.on_send = Some(cb.clone());
+            !g.queue.is_empty()
+        };
+        if has_pending {
+            cb();
+        }
     }
 }
 
@@ -74,6 +93,7 @@ impl<T> Drop for AsyncReceiver<T> {
     }
 }
 
+#[allow(dead_code)]
 pub struct RecvFuture<'a, T> {
     inner: &'a Arc<Mutex<ChannelInner<T>>>,
 }
@@ -98,6 +118,7 @@ pub fn async_channel<T>() -> (AsyncSender<T>, AsyncReceiver<T>) {
     let inner = Arc::new(Mutex::new(ChannelInner {
         queue: VecDeque::new(),
         waker: None,
+        on_send: None,
         closed: false,
     }));
     (
@@ -108,11 +129,11 @@ pub fn async_channel<T>() -> (AsyncSender<T>, AsyncReceiver<T>) {
     )
 }
 
-pub fn extract_win32_hwnd(window: &gpui::Window) -> Option<isize> {
+pub fn extract_win32_hwnd<W: raw_window_handle::HasWindowHandle>(window: &W) -> Option<isize> {
     #[cfg(windows)]
     {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        use raw_window_handle::RawWindowHandle;
+        match window.window_handle().ok()?.as_raw() {
             RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
             _ => None,
         }
@@ -121,6 +142,92 @@ pub fn extract_win32_hwnd(window: &gpui::Window) -> Option<isize> {
     {
         let _ = window;
         None
+    }
+}
+
+pub fn apply_win11_window_style(hwnd_raw: isize, dark: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute,
+        };
+        if hwnd_raw != 0 {
+            let hwnd = HWND(hwnd_raw as *mut _);
+            let corner = DWMWCP_ROUND.0 as u32;
+            let dark_val: u32 = if dark { 1 } else { 0 };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const corner).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const dark_val).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, dark);
+    }
+}
+
+pub fn activate_window_hwnd(hwnd_raw: isize) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+            SendInput, SetActiveWindow, SetFocus, VK_MENU,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+        if hwnd_raw != 0 {
+            unsafe {
+                let hwnd = HWND(hwnd_raw as *mut _);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetActiveWindow(hwnd);
+                let _ = SetFocus(Some(hwnd));
+                let inputs = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_MENU,
+                                dwFlags: KEYBD_EVENT_FLAGS(0),
+                                ..Default::default()
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_MENU,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                ..Default::default()
+                            },
+                        },
+                    },
+                ];
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
     }
 }
 
@@ -165,6 +272,74 @@ pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) {
     }
 }
 
+pub fn is_window_visible_hwnd(hwnd_raw: isize) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        if hwnd_raw != 0 {
+            unsafe { IsWindowVisible(HWND(hwnd_raw as *mut _)).as_bool() }
+        } else {
+            false
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        true
+    }
+}
+
+/// Thread-safe wakeup called from the IPC/tray thread when a new command arrives while the window
+/// is hidden in tray standby. Cloaks via DWM first so zero pixels are composited, then posts
+/// `ShowWindowAsync(SW_SHOWNA)` to flip `WS_VISIBLE=true` immediately, bypassing eframe's 100ms
+/// `INVISIBLE_WINDOW_REPAINT_INTERVAL` throttle completely.
+pub fn wake_hidden_window_cloaked_async(hwnd_raw: isize) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SW_SHOWNA, ShowWindowAsync,
+        };
+        if hwnd_raw != 0 {
+            unsafe {
+                let hwnd = HWND(hwnd_raw as *mut _);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    set_window_cloaked(hwnd_raw, true);
+                    let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+/// Asks Windows to trim unused working-set pages when entering background tray standby.
+/// Pages stay warm in the OS standby page list (zero disk I/O on wake) while dropping
+/// idle Private Working Set dramatically.
+pub fn trim_process_working_set() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Memory::{
+            SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        unsafe {
+            let _ = SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                usize::MAX,
+                usize::MAX,
+                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+            );
+        }
+    }
+}
+
 pub fn show_window_hwnd_no_activate(hwnd_raw: isize) {
     #[cfg(windows)]
     {
@@ -189,6 +364,7 @@ pub fn show_window_hwnd_no_activate(hwnd_raw: isize) {
     }
 }
 
+#[allow(dead_code)]
 pub fn force_redraw_window_now(hwnd_raw: isize) {
     #[cfg(windows)]
     {

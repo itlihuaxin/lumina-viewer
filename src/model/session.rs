@@ -1,9 +1,19 @@
 use std::path::{Path, PathBuf};
-
-use gpui::ImageId;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::folder::{FolderNavigator, paths_equal};
 use crate::model::TransformState;
+
+/// Framework-agnostic unique identifier for an immutable decoded or transformed render surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RenderId(pub u64);
+
+impl RenderId {
+    pub fn next() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// Tracks GPU paint health of the currently active canvas texture (`active_render_id`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -12,11 +22,11 @@ pub enum PaintStatus {
     #[default]
     None,
     /// `render_id` has been assigned to the canvas and is awaiting its first successful GPU paint.
-    Pending(ImageId),
+    Pending(RenderId),
     /// `render_id` was successfully painted on the GPU at least once.
-    Painted(ImageId),
+    Painted(RenderId),
     /// `render_id` failed GPU upload/drawing and the canvas is showing the error fallback page.
-    Failed { image_id: ImageId, error: String },
+    Failed { image_id: RenderId, error: String },
 }
 
 /// Pure, UI-independent state machine separating the *requested* navigation path,
@@ -27,9 +37,9 @@ pub struct DisplaySession {
     pub requested_path: Option<PathBuf>,
     pub displayed_path: Option<PathBuf>,
     /// The `base_render.id` of the currently displayed `LoadedImage`.
-    pub displayed_base_image_id: Option<ImageId>,
+    pub displayed_base_image_id: Option<RenderId>,
     /// The `active_render.id` currently bound to the canvas (base or transformed render).
-    pub active_render_id: Option<ImageId>,
+    pub active_render_id: Option<RenderId>,
     /// Authoritative GPU paint health for `active_render_id`.
     pub paint_status: PaintStatus,
     pub is_loading: bool,
@@ -57,7 +67,7 @@ impl DisplaySession {
         &mut self,
         generation: u64,
         path: PathBuf,
-        base_image_id: ImageId,
+        base_image_id: RenderId,
     ) -> bool {
         if generation != self.load_generation {
             return false;
@@ -105,7 +115,7 @@ impl DisplaySession {
 
     /// Binds a new `active_render_id` (e.g., after applying or resetting a rotation/flip)
     /// and resets paint status to `Pending` unless already confirmed painted for this ID.
-    pub fn set_active_render_id(&mut self, render_id: ImageId) {
+    pub fn set_active_render_id(&mut self, render_id: RenderId) {
         self.active_render_id = Some(render_id);
         if self.paint_status != PaintStatus::Painted(render_id) {
             self.paint_status = PaintStatus::Pending(render_id);
@@ -114,7 +124,7 @@ impl DisplaySession {
 
     /// Records a successful GPU paint for `image_id`.
     /// Ignores stale callbacks for non-active images and returns `true` only on state transition.
-    pub fn mark_paint_succeeded(&mut self, image_id: ImageId) -> bool {
+    pub fn mark_paint_succeeded(&mut self, image_id: RenderId) -> bool {
         if self.active_render_id != Some(image_id) {
             return false;
         }
@@ -128,7 +138,7 @@ impl DisplaySession {
     /// Records a GPU paint failure for `image_id`.
     /// Stale deferred failures from an already-replaced image are rejected so they can never
     /// obscure a healthy new image. Returns `true` only on state transition (deduplicated).
-    pub fn mark_paint_failed(&mut self, image_id: ImageId, error: String) -> bool {
+    pub fn mark_paint_failed(&mut self, image_id: RenderId, error: String) -> bool {
         if self.active_render_id != Some(image_id) {
             return false;
         }
@@ -156,7 +166,7 @@ impl DisplaySession {
     }
 
     /// Returns whether `image_id` is already confirmed painted as the current active render.
-    pub fn is_paint_confirmed_for(&self, image_id: ImageId) -> bool {
+    pub fn is_paint_confirmed_for(&self, image_id: RenderId) -> bool {
         self.active_render_id == Some(image_id)
             && self.paint_status == PaintStatus::Painted(image_id)
     }
@@ -272,7 +282,7 @@ pub enum TransformRejectReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransformTicket {
     pub image_generation: u64,
-    pub source_image_id: ImageId,
+    pub source_image_id: RenderId,
     pub transform_version: u64,
     pub transform: TransformState,
 }
@@ -302,7 +312,7 @@ impl TransformTracker {
         &mut self,
         session: &DisplaySession,
         navigator_current: Option<&Path>,
-        source_image_id: ImageId,
+        source_image_id: RenderId,
         new_transform: TransformState,
     ) -> Result<Option<TransformTicket>, TransformRejectReason> {
         if session.is_loading {
@@ -352,7 +362,7 @@ impl TransformTracker {
         &mut self,
         ticket: TransformTicket,
         current_image_generation: u64,
-        current_base_image_id: Option<ImageId>,
+        current_base_image_id: Option<RenderId>,
     ) -> bool {
         if ticket.image_generation != current_image_generation
             || Some(ticket.source_image_id) != current_base_image_id
@@ -372,33 +382,30 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use crate::image_engine::decode::swap_rb_in_place;
-    use crate::image_engine::{build_transformed_render, extract_frame_rgba};
+    use crate::image_engine::{
+        RenderFrameData, RenderFrames, build_transformed_render, extract_frame_rgba,
+    };
     use crate::model::Rotation;
-    use gpui::RenderImage;
-    use image::{Delay, Frame, Rgba, RgbaImage};
-    use smallvec::SmallVec;
+    use image::{Rgba, RgbaImage};
 
-    fn make_solid_bgra_render(width: u32, height: u32, rgba: [u8; 4]) -> Arc<RenderImage> {
-        let mut img = RgbaImage::from_pixel(width, height, Rgba(rgba));
-        swap_rb_in_place(&mut img);
-        let frames: SmallVec<[Frame; 1]> = smallvec::smallvec![Frame::from_parts(
-            img,
-            0,
-            0,
-            Delay::from_numer_denom_ms(0, 1)
-        )];
-        Arc::new(RenderImage::new(frames))
+    fn make_solid_rgba_render(width: u32, height: u32, rgba: [u8; 4]) -> Arc<RenderFrames> {
+        let img = RgbaImage::from_pixel(width, height, Rgba(rgba));
+        Arc::new(RenderFrames::from_frames(vec![RenderFrameData {
+            width,
+            height,
+            rgba: Arc::from(img.into_raw()),
+            delay_ms: 0,
+        }]))
     }
 
-    fn dummy_image_id(tag: u8) -> ImageId {
-        make_solid_bgra_render(1, 1, [tag, tag, tag, 255]).id
+    fn dummy_image_id(_tag: u8) -> RenderId {
+        RenderId::next()
     }
 
     /// Controllable delayed fake decoder queue: caller explicitly decides when each
     /// in-flight request resolves (and in what order, or with error).
     struct FakeDecoder {
-        pending: VecDeque<(u64, PathBuf, Option<Arc<RenderImage>>)>,
+        pending: VecDeque<(u64, PathBuf, Option<Arc<RenderFrames>>)>,
     }
 
     impl FakeDecoder {
@@ -488,8 +495,8 @@ mod tests {
         nav: FolderNavigator,
         session: DisplaySession,
         tracker: TransformTracker,
-        active_base: Option<(PathBuf, Arc<RenderImage>, Vec<u32>)>,
-        active_render: Option<Arc<RenderImage>>,
+        active_base: Option<(PathBuf, Arc<RenderFrames>, Vec<u32>)>,
+        active_render: Option<Arc<RenderFrames>>,
         window_title: String,
     }
 
@@ -513,7 +520,7 @@ mod tests {
             &mut self,
             generation: u64,
             path: PathBuf,
-            render: Arc<RenderImage>,
+            render: Arc<RenderFrames>,
         ) -> bool {
             let base_id = render.id;
             if !self
@@ -532,7 +539,7 @@ mod tests {
 
         fn request_rotate_cw(
             &mut self,
-        ) -> Result<Option<(TransformTicket, Arc<RenderImage>)>, TransformRejectReason> {
+        ) -> Result<Option<(TransformTicket, Arc<RenderFrames>)>, TransformRejectReason> {
             let Some((_, base, delays)) = self.active_base.as_ref() else {
                 return Err(TransformRejectReason::NoDisplayedImage);
             };
@@ -557,7 +564,7 @@ mod tests {
             }
         }
 
-        fn commit_transform(&mut self, ticket: TransformTicket, built: Arc<RenderImage>) -> bool {
+        fn commit_transform(&mut self, ticket: TransformTicket, built: Arc<RenderFrames>) -> bool {
             if !self.tracker.commit(
                 ticket,
                 self.session.load_generation,
@@ -577,7 +584,7 @@ mod tests {
             self.session.mark_paint_succeeded(id)
         }
 
-        fn simulate_paint_fail(&mut self, image_id: ImageId, err: &str) -> bool {
+        fn simulate_paint_fail(&mut self, image_id: RenderId, err: &str) -> bool {
             self.session.mark_paint_failed(image_id, err.to_string())
         }
 
@@ -593,14 +600,9 @@ mod tests {
                 return None;
             }
             let r = self.active_render.as_ref()?;
-            let sz = r.size(0);
+            let (w, h) = r.size(0);
             let bytes = r.as_bytes(0)?;
-            // Stored in BGRA -> convert pixel (0,0) back to RGBA for clear assertion
-            Some((
-                sz.width.0 as u32,
-                sz.height.0 as u32,
-                [bytes[2], bytes[1], bytes[0], bytes[3]],
-            ))
+            Some((w, h, [bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
 
         fn delete(
@@ -790,21 +792,28 @@ mod tests {
 
     #[test]
     fn test_p1_02_consecutive_transforms_reject_stale_and_match_clipboard_copy() {
-        // Create a 2-frame asymmetric animated BGRA RenderImage (3x2) with unique corner colors
+        // Create a 2-frame asymmetric animated RGBA RenderFrames (3x2) with unique corner colors
         let mut f0 = RgbaImage::from_pixel(3, 2, Rgba([10, 20, 30, 255]));
         f0.put_pixel(0, 0, Rgba([255, 0, 0, 255])); // top-left = red
         f0.put_pixel(2, 1, Rgba([0, 255, 0, 255])); // bottom-right = green
-        swap_rb_in_place(&mut f0);
 
         let mut f1 = RgbaImage::from_pixel(3, 2, Rgba([40, 50, 60, 255]));
         f1.put_pixel(0, 0, Rgba([0, 0, 255, 255])); // frame 1 top-left = blue
-        swap_rb_in_place(&mut f1);
 
-        let frames: SmallVec<[Frame; 1]> = smallvec::smallvec![
-            Frame::from_parts(f0, 0, 0, Delay::from_numer_denom_ms(50, 1)),
-            Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(50, 1)),
-        ];
-        let base_render = RenderImage::new(frames);
+        let base_render = RenderFrames::from_frames(vec![
+            RenderFrameData {
+                width: 3,
+                height: 2,
+                rgba: Arc::from(f0.into_raw()),
+                delay_ms: 50,
+            },
+            RenderFrameData {
+                width: 3,
+                height: 2,
+                rgba: Arc::from(f1.into_raw()),
+                delay_ms: 50,
+            },
+        ]);
         let delays = vec![50, 50];
 
         let nav = make_nav(&["Anim.gif"]);
@@ -871,20 +880,12 @@ mod tests {
         assert!(!tracker.is_transforming);
         assert_eq!(render3.frame_count(), 2);
 
-        // Verify frame 1 clipboard copy RGBA matches the final transformed BGRA render frame 1
+        // Verify frame 1 clipboard copy RGBA matches the final transformed RGBA render frame 1
         let (cw, ch, copied_rgba) = extract_frame_rgba(&base_render, 1, tracker.desired).unwrap();
-        let rendered_bgra = render3.as_bytes(1).unwrap();
-        let rsz = render3.size(1);
-        assert_eq!((cw, ch), (rsz.width.0 as u32, rsz.height.0 as u32));
-        for (cpx, rpx) in copied_rgba
-            .chunks_exact(4)
-            .zip(rendered_bgra.chunks_exact(4))
-        {
-            assert_eq!(cpx[0], rpx[2]); // R == B-swapped
-            assert_eq!(cpx[1], rpx[1]); // G
-            assert_eq!(cpx[2], rpx[0]); // B == R-swapped
-            assert_eq!(cpx[3], rpx[3]); // A
-        }
+        let rendered_rgba = render3.as_bytes(1).unwrap();
+        let (rw, rh) = render3.size(1);
+        assert_eq!((cw, ch), (rw, rh));
+        assert_eq!(copied_rgba.as_slice(), rendered_rgba);
     }
 
     #[test]
@@ -961,8 +962,8 @@ mod tests {
     fn test_r2_01_rotate_a_during_b_load_both_orders_preserves_canvas_clipboard_title_and_delete() {
         // Distinct pixel patterns and dimensions so A and B can never be confused:
         // A = 3x2 crimson red [220, 20, 40, 255]; B = 4x2 royal blue [20, 80, 240, 255].
-        let render_a = make_solid_bgra_render(3, 2, [220, 20, 40, 255]);
-        let render_b = make_solid_bgra_render(4, 2, [20, 80, 240, 255]);
+        let render_a = make_solid_rgba_render(3, 2, [220, 20, 40, 255]);
+        let render_b = make_solid_rgba_render(4, 2, [20, 80, 240, 255]);
 
         // --- Order 1: A displayed & already rotated 90° -> begin loading B (delayed) ->
         //     user tries rotating A during B load (rejected!) -> pre-switch A transform arrives
@@ -1040,8 +1041,8 @@ mod tests {
 
     #[test]
     fn test_r2_02_paint_failure_blocks_keyboard_and_button_delete_and_ignores_stale_error() {
-        let render_a = make_solid_bgra_render(4, 4, [200, 50, 50, 255]);
-        let render_b = make_solid_bgra_render(6, 4, [40, 180, 90, 255]);
+        let render_a = make_solid_rgba_render(4, 4, [200, 50, 50, 255]);
+        let render_b = make_solid_rgba_render(6, 4, [40, 180, 90, 255]);
 
         let mut h = ViewerHarness::new(&["BrokenA.png", "HealthyB.png"]);
         let mut bin = FakeRecycleBin::new();

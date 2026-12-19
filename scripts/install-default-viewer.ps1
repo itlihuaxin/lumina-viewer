@@ -308,7 +308,7 @@ if ($claimAppKey) {
 $capRel = Join-RegSubPath $prefix $CapabilitiesPath
 $assocRel = "$capRel\FileAssociations"
 Set-RegValueSafe $hkcu $capRel "ApplicationName" $AppName
-Set-RegValueSafe $hkcu $capRel "ApplicationDescription" "Rust + GPUI GPU-accelerated image viewer"
+Set-RegValueSafe $hkcu $capRel "ApplicationDescription" "Rust + egui GPU-accelerated image viewer"
 Set-RegValueSafe $hkcu $capRel "ApplicationIcon" $IconVal
 
 Set-RegValueSafe $hkcu $stateRel "InstalledExePath" $ExePath

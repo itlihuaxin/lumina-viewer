@@ -1215,13 +1215,15 @@ pub fn apply_transform(img: &RgbaImage, transform: TransformState) -> RgbaImage 
 }
 
 /// Swaps R and B channels in-place (RGBA <-> BGRA) with zero extra pixel buffer allocation.
+#[allow(dead_code)]
 pub fn swap_rb_in_place(img: &mut RgbaImage) {
     for px in img.as_mut().chunks_exact_mut(4) {
         px.swap(0, 2);
     }
 }
 
-/// Converts BGRA bytes back into straight RGBA bytes on demand (e.g. for clipboard copy).
+/// Converts BGRA bytes back into straight RGBA bytes on demand.
+#[allow(dead_code)]
 pub fn bgra_bytes_to_rgba(bgra: &[u8]) -> Vec<u8> {
     let mut out = bgra.to_vec();
     for px in out.chunks_exact_mut(4) {
@@ -1443,12 +1445,12 @@ mod tests {
             assert_eq!(loaded.metadata.width, w);
             assert_eq!(loaded.metadata.height, h);
 
-            // Uploaded RenderImage dimensions MUST strictly stay <= 16384 on BOTH axes
-            let render_sz = loaded.base_render.size(0);
-            assert!(render_sz.width.0 > 0 && render_sz.width.0 <= 16384);
-            assert!(render_sz.height.0 > 0 && render_sz.height.0 <= 16384);
-            assert_eq!(loaded.metadata.render_width, render_sz.width.0 as u32);
-            assert_eq!(loaded.metadata.render_height, render_sz.height.0 as u32);
+            // Uploaded RenderFrames dimensions MUST strictly stay <= 16384 on BOTH axes
+            let (rw, rh) = loaded.base_render.size(0);
+            assert!(rw > 0 && rw <= 16384);
+            assert!(rh > 0 && rh <= 16384);
+            assert_eq!(loaded.metadata.render_width, rw);
+            assert_eq!(loaded.metadata.render_height, rh);
 
             if expect_scaled {
                 assert!(loaded.metadata.preview_note.is_some());

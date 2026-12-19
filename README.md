@@ -5,11 +5,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](https://github.com/itlihuaxin/lumina-viewer)
 
-使用 **Rust + GPUI 0.3** 开发的轻量、现代、GPU 加速 Windows 图片查看器，旨在替代 Windows 自带照片应用。
+使用 **Rust + egui 0.38（eframe / OpenGL glow）** 开发的轻量、现代、GPU 加速 Windows 图片查看器，旨在替代 Windows 自带照片应用。
 
 ## 核心特性
 
-- **极速 GPU 渲染与预加载**：基于 Zed 的 GPUI（DirectX 11）渲染管线，内置后台多线程解码、LRU 内存缓存与相邻图片预取，大目录翻页瞬时响应。
+- **极速 GPU 渲染与预加载**：基于 `egui` + `eframe`（OpenGL `glow`）轻量 GPU 渲染管线，内置后台多线程解码、LRU 内存缓存与相邻图片预取，零 BGRA 通道拷贝，大目录翻页瞬时响应。
 - **主流格式与动图/矢量支持**：
   - 静态图：`PNG`、`JPEG`、`WebP`、`BMP`、`ICO`、`TIFF`、`TGA`、`QOI`、`PNM`、`HDR`、`DDS`、`EXR`
   - 动图：`GIF`、`Animated WebP`（支持播放/暂停与帧计数显示）
