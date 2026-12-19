@@ -4,6 +4,7 @@ use gpui::{
     WindowControlArea, div, px,
 };
 
+use crate::folder::{SortDirection, SortField};
 use crate::model::ThemeMode;
 use crate::ui::ImageViewer;
 use crate::ui::theme::ViewerPalette;
@@ -21,7 +22,7 @@ pub fn render_titlebar(
     let title_text = viewer
         .active_image
         .as_ref()
-        .map(|img| img.decoded.metadata.file_name.clone())
+        .map(|img| img.metadata.file_name.clone())
         .unwrap_or_else(|| "Lumina Image Viewer".to_string());
 
     let pos_badge = viewer
@@ -30,9 +31,9 @@ pub fn render_titlebar(
         .map(|(cur, total)| format!("{cur} / {total}"));
 
     let spec_badge = viewer.active_image.as_ref().map(|img| {
-        let meta = &img.decoded.metadata;
+        let meta = &img.metadata;
         let (eff_w, eff_h) = viewer
-            .transform
+            .desired_transform()
             .effective_dimensions(meta.width, meta.height);
         if meta.is_animated {
             format!(
@@ -54,6 +55,14 @@ pub fn render_titlebar(
     };
 
     let info_active = viewer.show_info_panel;
+    let sort_active = viewer.show_sort_menu;
+    let sort_label = format!(
+        "↑↓ {}",
+        viewer
+            .navigator
+            .sort_options
+            .short_label(viewer.navigator.synced_from_explorer)
+    );
 
     div()
         .id("floating-titlebar")
@@ -156,6 +165,51 @@ pub fn render_titlebar(
                     palette,
                     cx.listener(|this, _, window, cx| {
                         this.open_file_dialog(window, cx);
+                    }),
+                ))
+                // Sort & Group selector button
+                .when(has_image, |el| {
+                    el.child(
+                        div()
+                            .id("tb-sort")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .whitespace_nowrap()
+                            .bg(if sort_active {
+                                palette.surface_active
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .text_color(if sort_active {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            })
+                            .hover(|s| s.bg(palette.surface_hover).text_color(palette.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_sort_menu(cx);
+                                }),
+                            )
+                            .child(sort_label),
+                    )
+                })
+                // Fast Standby toggle (hide to tray for instant warm wake)
+                .child(titlebar_icon_btn(
+                    "tb-standby",
+                    "⚡",
+                    viewer.fast_standby,
+                    palette,
+                    cx.listener(|this, _, _window, cx| {
+                        this.toggle_fast_standby(cx);
                     }),
                 ))
                 // Theme toggle
@@ -264,8 +318,8 @@ pub fn render_titlebar(
                         .when(is_fullscreen, |el| {
                             el.on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|_, _, window, _| {
-                                    window.remove_window();
+                                cx.listener(|this, _, window, cx| {
+                                    this.request_close_or_hide(window, cx);
                                 }),
                             )
                         })
@@ -336,4 +390,184 @@ fn titlebar_util_btn(
         .hover(|s| s.bg(palette.surface_hover).text_color(palette.text_primary))
         .on_mouse_down(MouseButton::Left, on_click)
         .child(label)
+}
+
+pub fn render_sort_menu(
+    viewer: &ImageViewer,
+    palette: &ViewerPalette,
+    cx: &mut Context<ImageViewer>,
+) -> impl IntoElement {
+    let opts = viewer.navigator.sort_options;
+    let synced = viewer.navigator.synced_from_explorer;
+
+    div()
+        .id("sort-popover")
+        .absolute()
+        .top(px(50.0))
+        .right(px(164.0))
+        .w(px(236.0))
+        .p(px(10.0))
+        .rounded(px(12.0))
+        .bg(palette.surface_panel)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .on_mouse_move(cx.listener(|this, _, _window, cx| {
+            this.mark_chrome_hovered(true, cx);
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(sort_section_header("排序方式", palette))
+        .child(sort_menu_item(
+            "sort-field-name",
+            "名称",
+            opts.field == SortField::Name && !synced,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.set_sort_field(SortField::Name, window, cx);
+            }),
+        ))
+        .child(sort_menu_item(
+            "sort-field-modified",
+            "修改日期",
+            opts.field == SortField::Modified && !synced,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.set_sort_field(SortField::Modified, window, cx);
+            }),
+        ))
+        .child(sort_menu_item(
+            "sort-field-created",
+            "创建日期",
+            opts.field == SortField::Created && !synced,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.set_sort_field(SortField::Created, window, cx);
+            }),
+        ))
+        .child(sort_menu_item(
+            "sort-field-size",
+            "文件大小",
+            opts.field == SortField::Size && !synced,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.set_sort_field(SortField::Size, window, cx);
+            }),
+        ))
+        .child(menu_divider(palette))
+        .child(sort_section_header("排序方向", palette))
+        .child(sort_menu_item(
+            "sort-dir-asc",
+            "递增 ↑",
+            opts.direction == SortDirection::Asc && !synced,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.set_sort_direction(SortDirection::Asc, window, cx);
+            }),
+        ))
+        .child(sort_menu_item(
+            "sort-dir-desc",
+            "递减 ↓",
+            opts.direction == SortDirection::Desc && !synced,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.set_sort_direction(SortDirection::Desc, window, cx);
+            }),
+        ))
+        .child(menu_divider(palette))
+        .child(sort_section_header("分组依据", palette))
+        .child(sort_menu_item(
+            "sort-group-none",
+            "不分组",
+            !opts.group_by_date && !synced,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.set_group_by_date(false, window, cx);
+            }),
+        ))
+        .child(sort_menu_item(
+            "sort-group-date",
+            "按修改日期分组（匹配下载目录）",
+            opts.group_by_date && !synced,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.set_group_by_date(true, window, cx);
+            }),
+        ))
+        .child(menu_divider(palette))
+        .child(sort_menu_item(
+            "sort-sync-explorer",
+            if synced {
+                "跟随资源管理器（当前已同步）"
+            } else {
+                "自动跟随 Windows 资源管理器"
+            },
+            opts.sync_explorer,
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.toggle_sync_explorer(window, cx);
+            }),
+        ))
+}
+
+fn sort_section_header(title: &'static str, palette: &ViewerPalette) -> impl IntoElement {
+    div()
+        .px(px(8.0))
+        .pt(px(2.0))
+        .pb(px(2.0))
+        .text_size(px(11.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(palette.text_muted)
+        .child(title)
+}
+
+fn menu_divider(palette: &ViewerPalette) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(1.0))
+        .my(px(3.0))
+        .bg(palette.border_subtle)
+}
+
+fn sort_menu_item(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    palette: &ViewerPalette,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .bg(if selected {
+            palette.surface_active
+        } else {
+            gpui::transparent_black()
+        })
+        .text_color(if selected {
+            palette.accent
+        } else {
+            palette.text_primary
+        })
+        .hover(|s| s.bg(palette.surface_hover))
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.accent)
+                .child(if selected { "✓" } else { "" }),
+        )
 }

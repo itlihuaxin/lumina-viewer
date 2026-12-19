@@ -15,10 +15,9 @@ pub fn render_info_panel(
     let Some(active) = viewer.active_image.as_ref() else {
         return div().id("info-panel-empty");
     };
-    let meta = &active.decoded.metadata;
-    let (eff_w, eff_h) = viewer
-        .transform
-        .effective_dimensions(meta.width, meta.height);
+    let meta = &active.metadata;
+    let desired_tx = viewer.desired_transform();
+    let (eff_w, eff_h) = desired_tx.effective_dimensions(meta.width, meta.height);
     let path_str = meta.path.display().to_string();
     let folder_str = meta
         .path
@@ -28,13 +27,13 @@ pub fn render_info_panel(
 
     let transform_label = {
         let mut parts = Vec::new();
-        if viewer.transform.rotation.degrees() != 0 {
-            parts.push(format!("{}°", viewer.transform.rotation.degrees()));
+        if desired_tx.rotation.degrees() != 0 {
+            parts.push(format!("{}°", desired_tx.rotation.degrees()));
         }
-        if viewer.transform.flip_h {
+        if desired_tx.flip_h {
             parts.push("水平镜像".to_string());
         }
-        if viewer.transform.flip_v {
+        if desired_tx.flip_v {
             parts.push("垂直镜像".to_string());
         }
         if parts.is_empty() {
@@ -169,6 +168,16 @@ pub fn render_info_panel(
                             format!("{} × {} px ({})", eff_w, eff_h, meta.megapixels()),
                             palette,
                         ))
+                        .when(
+                            meta.render_width != meta.width || meta.render_height != meta.height,
+                            |el| {
+                                el.child(info_row(
+                                    "预览纹理",
+                                    format!("{} × {} px", meta.render_width, meta.render_height),
+                                    palette,
+                                ))
+                            },
+                        )
                         .child(info_row("宽高比", meta.aspect_ratio_label(), palette))
                         .child(info_row(
                             "透明通道",
@@ -191,6 +200,18 @@ pub fn render_info_panel(
                                 format!("{} 帧", meta.frame_count),
                                 palette,
                             ))
+                        })
+                        .when_some(meta.preview_note.clone(), |el, note| {
+                            el.child(
+                                div()
+                                    .mt(px(4.0))
+                                    .p(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(palette.accent_soft)
+                                    .text_size(px(11.0))
+                                    .text_color(palette.accent)
+                                    .child(note),
+                            )
                         }),
                 )
                 // Section 2: File Details

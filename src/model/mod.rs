@@ -1,3 +1,5 @@
+pub mod session;
+
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,10 +54,6 @@ pub struct TransformState {
 impl TransformState {
     pub fn is_identity(self) -> bool {
         self.rotation == Rotation::Deg0 && !self.flip_h && !self.flip_v
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::default();
     }
 
     pub fn effective_dimensions(self, width: u32, height: u32) -> (u32, u32) {
@@ -203,11 +201,14 @@ pub struct ImageMetadata {
     pub format_name: String,
     pub width: u32,
     pub height: u32,
+    pub render_width: u32,
+    pub render_height: u32,
     pub frame_count: usize,
     pub is_animated: bool,
     pub has_alpha: bool,
     pub modified_time: Option<String>,
     pub exif: Option<ExifSummary>,
+    pub preview_note: Option<String>,
 }
 
 impl ImageMetadata {

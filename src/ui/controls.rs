@@ -7,83 +7,79 @@ use crate::model::FitMode;
 use crate::ui::ImageViewer;
 use crate::ui::theme::ViewerPalette;
 
-pub fn render_side_nav_arrows(
+pub fn render_prev_nav_arrow(
+    palette: &ViewerPalette,
+    cx: &mut Context<ImageViewer>,
+) -> impl IntoElement {
+    div()
+        .id("nav-prev-edge")
+        .absolute()
+        .left(px(18.0))
+        .top_1_2()
+        .mt(px(-26.0))
+        .w(px(44.0))
+        .h(px(52.0))
+        .rounded(px(14.0))
+        .bg(palette.surface_glass)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(20.0))
+        .text_color(palette.text_primary)
+        .hover(|s| s.bg(palette.surface_active).text_color(palette.accent))
+        .on_mouse_move(cx.listener(|this, _, _window, cx| {
+            this.mark_chrome_hovered(true, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.prev_image(window, cx);
+            }),
+        )
+        .child("‹")
+}
+
+pub fn render_next_nav_arrow(
     viewer: &ImageViewer,
     palette: &ViewerPalette,
     cx: &mut Context<ImageViewer>,
 ) -> impl IntoElement {
-    if viewer.navigator.len() <= 1 || viewer.active_image.is_none() {
-        return div().id("side-nav-none");
-    }
-
     let right_offset = if viewer.show_info_panel { 340.0 } else { 18.0 };
 
     div()
-        .id("side-nav-layer")
-        .child(
-            div()
-                .id("nav-prev-edge")
-                .absolute()
-                .left(px(18.0))
-                .top_1_2()
-                .mt(px(-26.0))
-                .w(px(44.0))
-                .h(px(52.0))
-                .rounded(px(14.0))
-                .bg(palette.surface_glass)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(px(20.0))
-                .text_color(palette.text_primary)
-                .hover(|s| s.bg(palette.surface_active).text_color(palette.accent))
-                .on_mouse_move(cx.listener(|this, _, _window, cx| {
-                    this.mark_chrome_hovered(true, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.prev_image(window, cx);
-                    }),
-                )
-                .child("‹"),
+        .id("nav-next-edge")
+        .absolute()
+        .right(px(right_offset))
+        .top_1_2()
+        .mt(px(-26.0))
+        .w(px(44.0))
+        .h(px(52.0))
+        .rounded(px(14.0))
+        .bg(palette.surface_glass)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(20.0))
+        .text_color(palette.text_primary)
+        .hover(|s| s.bg(palette.surface_active).text_color(palette.accent))
+        .on_mouse_move(cx.listener(|this, _, _window, cx| {
+            this.mark_chrome_hovered(true, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.next_image(window, cx);
+            }),
         )
-        .child(
-            div()
-                .id("nav-next-edge")
-                .absolute()
-                .right(px(right_offset))
-                .top_1_2()
-                .mt(px(-26.0))
-                .w(px(44.0))
-                .h(px(52.0))
-                .rounded(px(14.0))
-                .bg(palette.surface_glass)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(px(20.0))
-                .text_color(palette.text_primary)
-                .hover(|s| s.bg(palette.surface_active).text_color(palette.accent))
-                .on_mouse_move(cx.listener(|this, _, _window, cx| {
-                    this.mark_chrome_hovered(true, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.next_image(window, cx);
-                    }),
-                )
-                .child("›"),
-        )
+        .child("›")
 }
 
 pub fn render_bottom_dock(
@@ -94,13 +90,14 @@ pub fn render_bottom_dock(
     let Some(active) = viewer.active_image.as_ref() else {
         return div().id("dock-hidden");
     };
-    let is_animated = active.decoded.metadata.is_animated;
+    let is_animated = active.metadata.is_animated;
     let is_playing = viewer.animation_playing;
     let zoom_label = format!("{}%", viewer.viewport.zoom_percent());
     let is_fit = viewer.viewport.fit_mode == FitMode::FitToWindow;
     let is_actual = viewer.viewport.fit_mode == FitMode::ActualSize;
     let can_nav = viewer.navigator.len() > 1;
     let checker_on = viewer.show_checkerboard;
+    let file_actions_enabled = viewer.actionable_displayed_path().is_some();
 
     div()
         .id("bottom-dock-wrapper")
@@ -239,7 +236,7 @@ pub fn render_bottom_dock(
                 .child(dock_btn(
                     "dock-flip-h",
                     "⇄",
-                    viewer.transform.flip_h,
+                    viewer.desired_transform().flip_h,
                     false,
                     palette,
                     cx.listener(|this, _, window, cx| {
@@ -249,7 +246,7 @@ pub fn render_bottom_dock(
                 .child(dock_btn(
                     "dock-flip-v",
                     "⇅",
-                    viewer.transform.flip_v,
+                    viewer.desired_transform().flip_v,
                     false,
                     palette,
                     cx.listener(|this, _, window, cx| {
@@ -282,36 +279,48 @@ pub fn render_bottom_dock(
                     }),
                 ))
                 // Copy Image to Clipboard
-                .child(dock_text_btn(
-                    "dock-copy",
-                    "复制",
-                    false,
-                    palette,
-                    cx.listener(|this, _, _window, cx| {
-                        this.copy_current_image(cx);
-                    }),
-                ))
+                .child(
+                    div()
+                        .when(!file_actions_enabled, |el| el.opacity(0.45))
+                        .child(dock_text_btn(
+                            "dock-copy",
+                            "复制",
+                            false,
+                            palette,
+                            cx.listener(|this, _, _window, cx| {
+                                this.copy_current_image(cx);
+                            }),
+                        )),
+                )
                 // Reveal in Explorer
-                .child(dock_text_btn(
-                    "dock-explorer",
-                    "定位",
-                    false,
-                    palette,
-                    cx.listener(|this, _, _window, cx| {
-                        this.reveal_in_explorer(cx);
-                    }),
-                ))
+                .child(
+                    div()
+                        .when(!file_actions_enabled, |el| el.opacity(0.45))
+                        .child(dock_text_btn(
+                            "dock-explorer",
+                            "定位",
+                            false,
+                            palette,
+                            cx.listener(|this, _, _window, cx| {
+                                this.reveal_in_explorer(cx);
+                            }),
+                        )),
+                )
                 // Delete to Recycle Bin
-                .child(dock_btn(
-                    "dock-delete",
-                    "🗑",
-                    false,
-                    true,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        this.delete_current_to_recycle_bin(window, cx);
-                    }),
-                )),
+                .child(
+                    div()
+                        .when(!file_actions_enabled, |el| el.opacity(0.45))
+                        .child(dock_btn(
+                            "dock-delete",
+                            "🗑",
+                            false,
+                            true,
+                            palette,
+                            cx.listener(|this, _, window, cx| {
+                                this.delete_current_to_recycle_bin(false, window, cx);
+                            }),
+                        )),
+                ),
         )
 }
 

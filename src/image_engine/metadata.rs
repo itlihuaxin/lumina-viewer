@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::BufReader;
+use std::fs;
+use std::io::Cursor;
 use std::path::Path;
 
 use chrono::{DateTime, Local};
@@ -21,9 +21,9 @@ pub fn read_file_basic_info(path: &Path) -> (u64, Option<String>) {
     }
 }
 
-pub fn read_exif_summary(path: &Path) -> Option<ExifSummary> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
+/// Parses EXIF directly from the already-read in-memory file bytes (avoiding a redundant disk open).
+pub fn read_exif_summary_from_bytes(raw_bytes: &[u8]) -> Option<ExifSummary> {
+    let mut reader = Cursor::new(raw_bytes);
     let exif_data = exif::Reader::new().read_from_container(&mut reader).ok()?;
 
     let field_str = |tag: Tag| -> Option<String> {

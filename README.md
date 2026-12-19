@@ -26,7 +26,7 @@
   - 顺/逆时针 90° 旋转、水平/垂直镜像翻转
 - **Windows 系统深度集成**：
   - 命令行传参直接打开图片或文件夹、支持直接拖拽文件/文件夹进窗口
-  - 单实例窗口模式（再次双击其他图片自动复用当前窗口并置顶，支持 `--new-window` / `-n` 强制新开窗口）
+  - 单实例窗口与 **⚡ 秒开常驻** 模式（默认开启：关闭窗口时释放图片显存并缩入系统托盘，下次双击任意图片 ~30–80ms 瞬开；标题栏 `⚡` 按钮可随时开关，右键托盘或 `Ctrl+Q` / `--quit` 彻底退出；支持 `--new-window` / `-n` 强制新开窗口）
   - 一键复制到系统剪贴板、移至 Windows 回收站、在资源管理器中定位、设为桌面壁纸
   - 提供 HKCU 注册脚本，无需管理员权限即可加入右键“打开方式”与 Windows“默认应用”列表
 
@@ -73,6 +73,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-default-viewer.ps1
 | `Space` | 动图播放/暂停（静态图则重置视图） |
 | `F11` / `Enter` | 全屏切换 |
 | `I` | 显示/隐藏右侧 EXIF 与图片信息面板 |
+| `S` | 打开/关闭排序与日期分组菜单（支持名称/修改日期/创建日期/大小、递增/递减、按修改日期分组、同步 Windows 资源管理器顺序） |
 | `T` | 切换透明棋盘格背景 |
 | `L` | 切换深色 / 浅色主题 |
 | `Ctrl+O` / `Ctrl+Shift+O` | 打开图片文件 / 打开图片文件夹 |
@@ -80,6 +81,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-default-viewer.ps1
 | `Ctrl+E` | 在 Windows 资源管理器中定位文件 |
 | `Delete` | 安全移至 Windows 回收站并切换下一张 |
 | `Esc` | 退出全屏或关闭信息面板 |
+| `Ctrl+W` / `Ctrl+Q` | 关闭窗口（常驻开启时缩入托盘） / 彻底退出 Lumina |
 
 ## 参与贡献
 

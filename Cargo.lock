@@ -2662,10 +2662,12 @@ dependencies = [
  "arboard",
  "chrono",
  "dirs 7.0.0",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "image",
  "kamadak-exif",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "serde",
@@ -2674,6 +2676,7 @@ dependencies = [
  "trash",
  "usvg",
  "windows 0.62.2",
+ "winreg",
 ]
 
 [[package]]

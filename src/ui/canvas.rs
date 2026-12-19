@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
     Point, Size, Styled, Window, canvas, div, fill, point, px, size,
@@ -11,12 +12,19 @@ pub fn render_canvas_layer(
     palette: &ViewerPalette,
     cx: &mut Context<ImageViewer>,
 ) -> impl IntoElement {
-    if let Some(error) = viewer.load_error.as_ref() {
+    if let Some(error) = viewer.session.load_error.as_ref() {
         return render_error_state(error.clone(), palette, cx).into_any_element();
     }
 
+    if let Some(paint_err) = viewer.session.paint_error() {
+        return render_error_state(paint_err.to_string(), palette, cx).into_any_element();
+    }
+
     if viewer.active_image.is_none() {
-        if viewer.is_loading {
+        if viewer.blank_for_standby {
+            return div().size_full().into_any_element();
+        }
+        if viewer.session.is_loading {
             return render_loading_state(palette).into_any_element();
         }
         return render_welcome_state(palette, cx).into_any_element();
@@ -30,18 +38,19 @@ pub fn render_canvas_layer(
     let frame_index = viewer
         .current_frame
         .min(render_image.frame_count().saturating_sub(1));
-    let has_alpha = active.decoded.metadata.has_alpha;
+    let has_alpha = active.metadata.has_alpha;
     let show_checkerboard = viewer.show_checkerboard && has_alpha;
-    let (img_w, img_h) = viewer.transform.effective_dimensions(
-        active.decoded.metadata.width,
-        active.decoded.metadata.height,
-    );
+    let (img_w, img_h) = viewer
+        .applied_transform()
+        .effective_dimensions(active.metadata.width, active.metadata.height);
     let viewport = viewer.viewport;
     let checker_a = palette.checker_a;
     let checker_b = palette.checker_b;
     let border_subtle = palette.border_subtle;
     let info_panel_open = viewer.show_info_panel;
+    let paint_already_confirmed = viewer.session.is_paint_confirmed_for(render_image.id);
     let entity_weak = cx.entity().downgrade();
+    let entity_weak_paint = entity_weak.clone();
 
     div()
         .id("image-canvas-container")
@@ -103,7 +112,7 @@ pub fn render_canvas_layer(
                 move |bounds: Bounds<Pixels>,
                       _prepaint: Bounds<Pixels>,
                       window: &mut Window,
-                      _cx: &mut gpui::App| {
+                      cx: &mut gpui::App| {
                     let view_w = f32::from(bounds.size.width);
                     let view_h = f32::from(bounds.size.height);
                     let right_inset = if info_panel_open { 326.0 } else { 0.0 };
@@ -133,14 +142,33 @@ pub fn render_canvas_layer(
                         paint_checkerboard(window, visible, checker_a, checker_b);
                     }
 
-                    let _ = window.paint_image(
+                    let render_id = render_image.id;
+                    if let Err(err) = window.paint_image(
                         bounds,
                         image_bounds,
                         Corners::default(),
                         render_image,
                         frame_index,
                         false,
-                    );
+                    ) {
+                        let entity_for_err = entity_weak_paint.clone();
+                        let msg = format!("GPU 纹理绘制失败（可能超出显存或纹理尺寸上限）：{err}");
+                        window.defer(cx, move |_window, cx| {
+                            let _ = entity_for_err.update(cx, |this, cx| {
+                                this.report_paint_error_once(render_id, msg, cx);
+                            });
+                        });
+                        return;
+                    }
+
+                    if !paint_already_confirmed {
+                        let entity_for_ok = entity_weak_paint.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = entity_for_ok.update(cx, |this, cx| {
+                                this.mark_paint_succeeded(render_id, cx);
+                            });
+                        });
+                    }
 
                     // Subtle hairline border framing the image
                     window.paint_quad(gpui::PaintQuad {
@@ -154,6 +182,31 @@ pub fn render_canvas_layer(
                 },
             )
             .size_full(),
+        )
+        .when(
+            viewer.show_loading_badge || viewer.transform_tracker.is_transforming,
+            |el| {
+                let status_text = if viewer.show_loading_badge {
+                    "正在加载下一张..."
+                } else {
+                    "正在旋转/翻转..."
+                };
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(58.0))
+                        .left(px(18.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(999.0))
+                        .bg(palette.surface_panel)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .text_size(px(11.0))
+                        .text_color(palette.text_secondary)
+                        .child(status_text),
+                )
+            },
         )
         .into_any_element()
 }
