@@ -700,7 +700,7 @@ mod tests {
             base_render: Arc::new(RenderFrames::from_frames(vec![RenderFrameData {
                 width: side,
                 height: side,
-                rgba: Arc::from(rgba.into_raw()),
+                rgba: Arc::new(rgba.into_raw()),
                 delay_ms: 16,
             }])),
             estimated_bytes: actual,
@@ -968,6 +968,7 @@ mod tests {
             max_concurrent_prefetches: 1,
             max_prefetch_entry_bytes: 64,
             max_texture_edge: 16384,
+            ..DecodeBudget::default()
         };
         let budget = InflightBudget::new(cfg);
         let mut coord: LoadCoordinator<u32> = LoadCoordinator::default();

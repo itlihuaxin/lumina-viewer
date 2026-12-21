@@ -23,6 +23,12 @@ pub struct DecodeBudget {
     pub max_concurrent_prefetches: usize,
     /// Single-entry cap for background prefetches (larger files skip prefetch and load on demand).
     pub max_prefetch_entry_bytes: usize,
+    /// Soft byte budget for resident OpenGL GPU textures (estimated via `TextureHandle::byte_size()`).
+    pub max_gpu_texture_bytes: usize,
+    /// Maximum frames retained concurrently in GPU VRAM for a single animated image.
+    pub max_animated_gpu_frames: usize,
+    /// Maximum aggregate bytes of prepared `ColorImage` buffers waiting to upload to GPU.
+    pub max_pending_upload_bytes: usize,
     /// Maximum safe GPU texture edge supported across desktop OpenGL/D3D backends (16384 px).
     pub max_texture_edge: u32,
 }
@@ -38,6 +44,9 @@ impl Default for DecodeBudget {
             max_concurrent_decodes: 2,
             max_concurrent_prefetches: 1,
             max_prefetch_entry_bytes: 48 * 1024 * 1024,
+            max_gpu_texture_bytes: 128 * 1024 * 1024,
+            max_animated_gpu_frames: 4,
+            max_pending_upload_bytes: 64 * 1024 * 1024,
             max_texture_edge: 16384,
         }
     }
@@ -82,8 +91,8 @@ impl InflightShared {
     }
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct InflightSnapshot {
     pub active_count: usize,
     pub prefetch_count: usize,
@@ -116,7 +125,7 @@ impl InflightBudget {
         self.budget
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn snapshot(&self) -> InflightSnapshot {
         let g = self.shared.inner.lock().unwrap();
         InflightSnapshot {
@@ -329,6 +338,61 @@ impl Drop for BudgetPermit {
             std::mem::take(&mut g.waiters)
         };
         self.shared.wake_waiters_and_notify(waiters);
+    }
+}
+
+/// Bounded byte tracker for prepared `ColorImage` buffers queued for GPU texture upload.
+/// Ensures rapid switching on huge images cannot accumulate unbounded pending upload buffers.
+#[derive(Clone)]
+pub struct PendingUploadBudget {
+    max_bytes: usize,
+    state: Arc<Mutex<(usize, usize)>>, // (live_bytes, peak_bytes)
+}
+
+impl PendingUploadBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.max(1),
+            state: Arc::new(Mutex::new((0, 0))),
+        }
+    }
+
+    pub fn try_reserve(&self, bytes: usize) -> Option<PendingUploadPermit> {
+        let mut g = self.state.lock().unwrap();
+        // Allow a lone foreground frame even if single-frame exceeds soft cap,
+        // while strictly blocking additional concurrent pending uploads over budget.
+        if g.0 > 0 && g.0.saturating_add(bytes) > self.max_bytes {
+            return None;
+        }
+        g.0 = g.0.saturating_add(bytes);
+        g.1 = g.1.max(g.0);
+        Some(PendingUploadPermit {
+            state: self.state.clone(),
+            bytes,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn live_bytes(&self) -> usize {
+        self.state.lock().unwrap().0
+    }
+
+    #[allow(dead_code)]
+    pub fn peak_bytes(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+}
+
+pub struct PendingUploadPermit {
+    state: Arc<Mutex<(usize, usize)>>,
+    bytes: usize,
+}
+
+impl Drop for PendingUploadPermit {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.0 = g.0.saturating_sub(self.bytes);
+        }
     }
 }
 

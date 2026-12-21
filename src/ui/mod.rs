@@ -4,7 +4,7 @@ pub mod info_panel;
 pub mod theme;
 pub mod titlebar;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -25,14 +25,18 @@ use crate::config::AppConfig;
 use crate::folder::{
     FolderNavigator, SortDirection, SortField, SortOptions, paths_equal, strip_verbatim_prefix,
 };
-use crate::image_engine::budget::{AcquirePermitFuture, BudgetPermit, DecodeRole, InflightBudget};
+use crate::image_engine::budget::{
+    AcquirePermitFuture, BudgetPermit, DecodeRole, InflightBudget, PendingUploadBudget,
+    PendingUploadPermit,
+};
 use crate::image_engine::decode::estimate_decoded_frame_bytes;
 use crate::image_engine::loader::{
     AcquireJob, LoadCoordinator, LoadKey, SharedJobHandle, block_on_simple, run_foreground_job,
     run_prefetched_probe_and_decode,
 };
 use crate::image_engine::{
-    ImageCache, LoadedImage, PREFETCH_BUDGET_SKIP_PREFIX, RenderFrames, extract_frame_rgba,
+    GpuTextureCache, ImageCache, LoadedImage, PREFETCH_BUDGET_SKIP_PREFIX, RenderFrames,
+    extract_frame_rgba,
 };
 use crate::model::session::{
     DeleteBlockReason, DeleteError, DisplaySession, PaintFrameKey, RenderId, TransformTracker,
@@ -174,6 +178,93 @@ fn spawn_probe_pool() -> Sender<ProbeTask> {
     tx
 }
 
+const OFFLOAD_COLOR_PREP_THRESHOLD_BYTES: usize = 24 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StandbyTrimPolicy {
+    Immediate,
+    Delayed(Duration),
+    Disabled,
+}
+
+impl StandbyTrimPolicy {
+    fn from_env() -> Self {
+        let Ok(raw) = std::env::var("LUMINA_STANDBY_TRIM") else {
+            return Self::Delayed(Duration::from_secs(10));
+        };
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "immediate" {
+            Self::Immediate
+        } else if lower == "none" || lower == "off" || lower == "disabled" {
+            Self::Disabled
+        } else if let Some(ms_str) = lower.strip_prefix("delayed:") {
+            let ms = ms_str.parse::<u64>().unwrap_or(10_000);
+            Self::Delayed(Duration::from_millis(ms))
+        } else {
+            Self::Delayed(Duration::from_secs(10))
+        }
+    }
+}
+
+struct UploadPrepTask {
+    generation: u64,
+    req_id: u64,
+    render: Arc<RenderFrames>,
+    frame_idx: usize,
+    has_alpha: bool,
+    permit: PendingUploadPermit,
+    latest_load_gen: Arc<AtomicU64>,
+    tx: Sender<BgEvent>,
+    ctx: egui::Context,
+}
+
+struct PreparedUpload {
+    generation: u64,
+    key: (RenderId, usize),
+    image: Arc<egui::ColorImage>,
+    _permit: PendingUploadPermit,
+}
+
+fn spawn_upload_prep_worker() -> Sender<UploadPrepTask> {
+    let (tx, rx) = mpsc::channel::<UploadPrepTask>();
+    let _ = thread::Builder::new()
+        .name("lumina-tex-prep".into())
+        .spawn(move || {
+            while let Ok(task) = rx.recv() {
+                // Generation check BEFORE converting pixels (PERF-03!)
+                if task.latest_load_gen.load(AtomicOrdering::Acquire) != task.generation {
+                    drop(task.permit);
+                    continue;
+                }
+                crate::startup_prof::mark_req(task.req_id, "tex_convert_bg_start");
+                let Some(color_img) = task
+                    .render
+                    .to_color_image_arc(task.frame_idx, task.has_alpha)
+                else {
+                    drop(task.permit);
+                    continue;
+                };
+                crate::startup_prof::mark_req(task.req_id, "tex_convert_bg_done");
+                // Re-check generation BEFORE queuing prepared buffer to UI thread
+                if task.latest_load_gen.load(AtomicOrdering::Acquire) != task.generation {
+                    drop(color_img);
+                    drop(task.permit);
+                    continue;
+                }
+                let _ = task.tx.send(BgEvent::TexturePrepared {
+                    generation: task.generation,
+                    req_id: task.req_id,
+                    render_id: task.render.id,
+                    frame_idx: task.frame_idx,
+                    image: color_img,
+                    permit: task.permit,
+                });
+                task.ctx.request_repaint();
+            }
+        });
+    tx
+}
+
 enum BgEvent {
     OpenPathProbed {
         open_gen: u64,
@@ -210,6 +301,14 @@ enum BgEvent {
         path: PathBuf,
         epoch: u64,
         outcome: Option<(LoadKey, Result<LoadedImage, String>)>,
+    },
+    TexturePrepared {
+        generation: u64,
+        req_id: u64,
+        render_id: RenderId,
+        frame_idx: usize,
+        image: Arc<egui::ColorImage>,
+        permit: PendingUploadPermit,
     },
     DialogPicked(PathBuf),
 }
@@ -298,7 +397,11 @@ pub struct LuminaApp {
 
     pub active_image: Option<LoadedImage>,
     pub active_render: Option<Arc<RenderFrames>>,
-    gpu_textures: HashMap<(RenderId, usize), TextureHandle>,
+    gpu_textures: GpuTextureCache<TextureHandle>,
+    pending_upload_budget: PendingUploadBudget,
+    upload_prep_tx: Sender<UploadPrepTask>,
+    pending_upload_key: Option<(u64, RenderId, usize)>,
+    prepared_upload: Option<PreparedUpload>,
 
     pub transform_tracker: TransformTracker,
     pub viewport: ViewportState,
@@ -314,6 +417,8 @@ pub struct LuminaApp {
 
     hwnd: Option<isize>,
     standby: StandbyPhase,
+    standby_trim_policy: StandbyTrimPolicy,
+    standby_trim_at: Option<Instant>,
     pub blank_for_standby: bool,
     visual_revision: u64,
     rendered_revision: u64,
@@ -395,6 +500,8 @@ impl LuminaApp {
 
         let (bg_tx, bg_rx) = mpsc::channel();
         let probe_tx = spawn_probe_pool();
+        let upload_prep_tx = spawn_upload_prep_worker();
+        let budget_cfg = inflight_budget.config();
         let now = Instant::now();
 
         let mut app = Self {
@@ -406,7 +513,14 @@ impl LuminaApp {
             inflight_prefetch_paths: HashSet::new(),
             active_image: None,
             active_render: None,
-            gpu_textures: HashMap::new(),
+            gpu_textures: GpuTextureCache::new(
+                budget_cfg.max_gpu_texture_bytes,
+                budget_cfg.max_animated_gpu_frames,
+            ),
+            pending_upload_budget: PendingUploadBudget::new(budget_cfg.max_pending_upload_bytes),
+            upload_prep_tx,
+            pending_upload_key: None,
+            prepared_upload: None,
             transform_tracker: TransformTracker::default(),
             viewport: ViewportState::default(),
             current_frame: 0,
@@ -419,6 +533,8 @@ impl LuminaApp {
             fast_standby,
             hwnd,
             standby: StandbyPhase::Visible,
+            standby_trim_policy: StandbyTrimPolicy::from_env(),
+            standby_trim_at: None,
             blank_for_standby: false,
             visual_revision: 0,
             rendered_revision: 0,
@@ -579,7 +695,14 @@ impl LuminaApp {
     }
 
     fn drop_gpu_textures_for(&mut self, render_id: RenderId) {
-        self.gpu_textures.retain(|(id, _), _| *id != render_id);
+        self.gpu_textures.remove_render(render_id);
+        if self
+            .prepared_upload
+            .as_ref()
+            .is_some_and(|p| p.key.0 == render_id)
+        {
+            self.prepared_upload = None;
+        }
     }
 
     fn drop_evicted_textures(&mut self, evicted: Vec<RenderId>) {
@@ -681,7 +804,7 @@ impl LuminaApp {
         };
         let key = (render.id, frame_idx);
 
-        if let Some(handle) = self.gpu_textures.get(&key) {
+        if let Some(handle) = self.gpu_textures.get_and_touch(&key) {
             if !self.active_req_drawn {
                 crate::startup_prof::mark_req(self.active_req_id, "tex_cache_hit");
             }
@@ -697,16 +820,79 @@ impl LuminaApp {
             return None;
         }
 
+        let anim_window = if active.metadata.is_animated && render.frame_count() > 1 {
+            Some((render.id, frame_idx, render.frame_count()))
+        } else {
+            None
+        };
+
+        // Check whether a background-prepared ColorImage for this exact (generation, key) is ready
+        if let Some(prep) = self.prepared_upload.take() {
+            if prep.generation == self.session.load_generation && prep.key == key {
+                self.pending_upload_key = None;
+                let tex_opts = TextureOptions {
+                    magnification: TextureFilter::Linear,
+                    minification: TextureFilter::Linear,
+                    ..Default::default()
+                };
+                let handle = ctx.load_texture(
+                    format!("lumina_{}_{}", render.id.0, frame_idx),
+                    egui::ImageData::Color(prep.image),
+                    tex_opts,
+                );
+                let tex_id = handle.id();
+                let byte_size = handle.byte_size();
+                crate::startup_prof::mark_req_detail(
+                    self.active_req_id,
+                    "tex_upload_done",
+                    format!("{byte_size}B"),
+                );
+                self.gpu_textures
+                    .insert_with_protection(key, handle, byte_size, key, anim_window);
+                return Some((paint_key, tex_id, has_alpha, eff_w, eff_h, transform));
+            }
+            // Stale prepared buffer dropped immediately, releasing PendingUploadPermit
+        }
+
+        // For oversized frames (>24 MiB), offload ColorImage conversion to bounded background prep
+        // worker (strictly capped by PendingUploadBudget & double-fenced by load_generation).
+        let frame_bytes = render.frame_byte_len(frame_idx);
+        if frame_bytes > OFFLOAD_COLOR_PREP_THRESHOLD_BYTES {
+            let gen_id = self.session.load_generation;
+            let wanted = (gen_id, render.id, frame_idx);
+            if self.pending_upload_key != Some(wanted) {
+                if let Some(permit) = self.pending_upload_budget.try_reserve(frame_bytes) {
+                    self.pending_upload_key = Some(wanted);
+                    let _ = self.upload_prep_tx.send(UploadPrepTask {
+                        generation: gen_id,
+                        req_id: self.active_req_id,
+                        render,
+                        frame_idx,
+                        has_alpha,
+                        permit,
+                        latest_load_gen: self.latest_load_gen.clone(),
+                        tx: self.bg_tx.clone(),
+                        ctx: ctx.clone(),
+                    });
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+
+        // Fast synchronous path for normal frames (<=24 MiB) or when upload prep queue is busy
         crate::startup_prof::mark_req_detail(
             self.active_req_id,
             "tex_prepare_start",
             format!("{fw}x{fh} f={frame_idx}"),
         );
-        let Some(color_img) = render.to_color_image(frame_idx) else {
+        let Some(color_img) = render.to_color_image_arc(frame_idx, has_alpha) else {
             self.session
                 .mark_paint_failed_frame(paint_key, "无法构建 GPU 纹理图像数据".to_string());
             return None;
         };
+        crate::startup_prof::mark_req(self.active_req_id, "tex_convert_done");
 
         let tex_opts = TextureOptions {
             magnification: TextureFilter::Linear,
@@ -715,16 +901,18 @@ impl LuminaApp {
         };
         let handle = ctx.load_texture(
             format!("lumina_{}_{}", render.id.0, frame_idx),
-            color_img,
+            egui::ImageData::Color(color_img),
             tex_opts,
         );
         let tex_id = handle.id();
+        let byte_size = handle.byte_size();
         crate::startup_prof::mark_req_detail(
             self.active_req_id,
             "tex_upload_done",
-            format!("{}B", handle.byte_size()),
+            format!("{byte_size}B"),
         );
-        self.gpu_textures.insert(key, handle);
+        self.gpu_textures
+            .insert_with_protection(key, handle, byte_size, key, anim_window);
         Some((paint_key, tex_id, has_alpha, eff_w, eff_h, transform))
     }
 
@@ -854,6 +1042,7 @@ impl LuminaApp {
 
         match cmd {
             IpcCommand::Open(path) => {
+                self.standby_trim_at = None;
                 let req_id = crate::startup_prof::next_request_id();
                 self.active_req_id = req_id;
                 self.active_req_drawn = false;
@@ -891,6 +1080,7 @@ impl LuminaApp {
                 }
             }
             IpcCommand::Show => {
+                self.standby_trim_at = None;
                 let was_hidden = matches!(
                     self.standby,
                     StandbyPhase::Hidden
@@ -1117,6 +1307,29 @@ impl LuminaApp {
                         }
                     }
                 }
+                BgEvent::TexturePrepared {
+                    generation,
+                    req_id,
+                    render_id,
+                    frame_idx,
+                    image,
+                    permit,
+                } => {
+                    if generation != self.session.load_generation {
+                        // Drop stale prepared ColorImage & release PendingUploadPermit immediately
+                        drop(image);
+                        drop(permit);
+                        continue;
+                    }
+                    let _ = req_id;
+                    self.prepared_upload = Some(PreparedUpload {
+                        generation,
+                        key: (render_id, frame_idx),
+                        image,
+                        _permit: permit,
+                    });
+                    ctx.request_repaint();
+                }
                 BgEvent::DialogPicked(path) => {
                     self.open_path(&path, ctx);
                 }
@@ -1159,6 +1372,8 @@ impl LuminaApp {
         self.inflight_prefetch_paths.clear();
         self.transform_tracker.reset();
         self.active_load = None;
+        self.pending_upload_key = None;
+        self.prepared_upload = None;
         self.load_started_at = None;
         self.show_loading_badge = false;
         if let Some(old_active) = self.active_render.take() {
@@ -2199,7 +2414,32 @@ impl eframe::App for LuminaApp {
                 windows_integration::set_window_cloaked(hwnd, false);
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            windows_integration::trim_process_working_set();
+            match self.standby_trim_policy {
+                StandbyTrimPolicy::Immediate => {
+                    self.standby_trim_at = None;
+                    windows_integration::trim_process_working_set();
+                }
+                StandbyTrimPolicy::Delayed(delay) => {
+                    self.standby_trim_at = Some(Instant::now() + delay);
+                    ctx.request_repaint_after(delay);
+                }
+                StandbyTrimPolicy::Disabled => {
+                    self.standby_trim_at = None;
+                }
+            }
+        }
+
+        // Delayed standby working-set trim fires once after sustained idle in system tray
+        if self.standby == StandbyPhase::Hidden {
+            if let Some(trim_at) = self.standby_trim_at {
+                let now = Instant::now();
+                if now >= trim_at {
+                    self.standby_trim_at = None;
+                    windows_integration::trim_process_working_set();
+                } else {
+                    ctx.request_repaint_after(trim_at.saturating_duration_since(now));
+                }
+            }
         }
 
         // Process async decode futures and background worker events

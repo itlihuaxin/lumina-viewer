@@ -105,8 +105,8 @@ fn open_limited_decoder<'a>(
 }
 
 /// Fast header-only byte estimate (zero pixel allocation) accounting for actual decoder
-/// bit depth (`decoder.total_bytes()`) as well as final RGBA8 bytes, used to reserve in-flight
-/// budget and skip oversized prefetch candidates before decoding.
+/// bit depth (`decoder.total_bytes()`), multi-frame animated GIF/WebP containers, and final
+/// RGBA8 bytes, used to reserve in-flight budget and skip oversized prefetch candidates.
 pub fn estimate_decoded_frame_bytes(path: &Path) -> usize {
     let ext = path
         .extension()
@@ -116,13 +116,37 @@ pub fn estimate_decoded_frame_bytes(path: &Path) -> usize {
     if ext == "svg" {
         return 1600 * 1600 * 4;
     }
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if let Ok(reader) = ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
+        let fmt = reader.format();
         if let Ok(decoder) = reader.into_decoder() {
             let (w, h) = decoder.dimensions();
             let rgba_bytes = (w as u128).saturating_mul(h as u128).saturating_mul(4);
             let src_bytes = decoder.total_bytes() as u128;
-            let est = src_bytes.max(rgba_bytes).min(usize::MAX as u128) as usize;
-            return est.max(4096);
+            let mut est = src_bytes.max(rgba_bytes);
+            // Multi-frame animation reservation: GIF and animated WebP store multiple frames in
+            // memory; estimate conservative frame count from container size / animation header so
+            // in-flight reservation does not under-account by an order of magnitude (PERF-03).
+            if fmt == Some(ImageFormat::Gif) && rgba_bytes > 0 {
+                // Estimate frames conservatively from compressed file length (at least 4 frames if >2KB)
+                let est_frames = if file_len > 2048 {
+                    ((file_len as u128) / (rgba_bytes / 16).max(512)).clamp(4, 32)
+                } else {
+                    1
+                };
+                est = est.max(rgba_bytes.saturating_mul(est_frames));
+            } else if fmt == Some(ImageFormat::WebP) && rgba_bytes > 0 {
+                if let Ok(f) = File::open(path) {
+                    if let Ok(webp) = WebPDecoder::new(std::io::BufReader::new(f)) {
+                        if webp.has_animation() {
+                            let est_frames =
+                                ((file_len as u128) / (rgba_bytes / 20).max(1024)).clamp(4, 32);
+                            est = est.max(rgba_bytes.saturating_mul(est_frames));
+                        }
+                    }
+                }
+            }
+            return (est.min(usize::MAX as u128) as usize).max(4096);
         }
     }
     if let Ok(reader) = ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
@@ -133,9 +157,7 @@ pub fn estimate_decoded_frame_bytes(path: &Path) -> usize {
                 .max(4096);
         }
     }
-    fs::metadata(path)
-        .map(|m| (m.len() as usize).saturating_mul(4).max(4096))
-        .unwrap_or(1024 * 1024)
+    (file_len as usize).saturating_mul(4).max(4096)
 }
 
 #[allow(dead_code)]

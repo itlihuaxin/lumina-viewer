@@ -481,7 +481,7 @@ mod tests {
         Arc::new(RenderFrames::from_frames(vec![RenderFrameData {
             width,
             height,
-            rgba: Arc::from(img.into_raw()),
+            rgba: Arc::new(img.into_raw()),
             delay_ms: 0,
         }]))
     }
@@ -892,13 +892,13 @@ mod tests {
             RenderFrameData {
                 width: 3,
                 height: 2,
-                rgba: Arc::from(f0.into_raw()),
+                rgba: Arc::new(f0.into_raw()),
                 delay_ms: 50,
             },
             RenderFrameData {
                 width: 3,
                 height: 2,
-                rgba: Arc::from(f1.into_raw()),
+                rgba: Arc::new(f1.into_raw()),
                 delay_ms: 50,
             },
         ]);
@@ -1207,7 +1207,7 @@ mod tests {
         let base = RenderFrames::from_frames(vec![RenderFrameData {
             width: 6,
             height: 4,
-            rgba: Arc::from(src.as_raw().clone()),
+            rgba: Arc::new(src.as_raw().clone()),
             delay_ms: 0,
         }]);
 
