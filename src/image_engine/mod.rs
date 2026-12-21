@@ -125,6 +125,8 @@ impl LoadedImage {
 }
 
 /// Builds a transformed `RenderFrames` directly from the straight-RGBA8 frames in `base`.
+/// Retained for CPU-vs-GPU cross-checking in unit tests; production UI rotates/flips on GPU via Mesh UVs.
+#[cfg(test)]
 pub fn build_transformed_render(
     base: &RenderFrames,
     delays_ms: &[u32],

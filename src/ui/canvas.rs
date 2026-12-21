@@ -1,6 +1,6 @@
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Layout, PointerButton, Pos2, Rect, RichText,
-    Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, FontId, Layout, PointerButton, Rect, RichText, Sense,
+    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::LuminaApp;
@@ -91,8 +91,9 @@ pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPal
         }
     }
 
-    // Resolve current frame texture (validating GPU max_texture_side and recording paint health)
-    let Some((render_id, tex_id, has_alpha, img_w, img_h)) =
+    // Resolve current frame texture (validating GPU max_texture_side and recording paint health).
+    // Always reuses the underlying base_render texture across all rotations & flips (PERF-02!).
+    let Some((paint_key, tex_id, has_alpha, img_w, img_h, transform)) =
         app.ensure_active_frame_texture(ui.ctx())
     else {
         // ensure_active_frame_texture already recorded paint_error if GPU upload failed
@@ -127,12 +128,25 @@ pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPal
             paint_checkerboard(&painter, visible, palette.checker_a, palette.checker_b);
         }
 
-        painter.image(
-            tex_id,
-            image_rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        // GPU-only rotation & flip via 4-vertex Mesh with inverse-transformed UVs (0 pixel copy!)
+        let uvs = transform.uv_corners();
+        let corners = [
+            image_rect.left_top(),
+            image_rect.right_top(),
+            image_rect.right_bottom(),
+            image_rect.left_bottom(),
+        ];
+        let mut mesh = egui::Mesh::with_texture(tex_id);
+        mesh.vertices.reserve(4);
+        for i in 0..4 {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: corners[i],
+                uv: pos2(uvs[i].0, uvs[i].1),
+                color: Color32::WHITE,
+            });
+        }
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        painter.add(egui::Shape::mesh(mesh));
 
         painter.rect_stroke(
             visible,
@@ -141,10 +155,10 @@ pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPal
             StrokeKind::Inside,
         );
 
-        // Confirm CPU-side texture upload + draw command submission for this RenderId (R2-02 gate).
-        // Note: this marks draw command submission, NOT GPU swap/display visibility (verified externally).
-        if !app.session.is_paint_confirmed_for(render_id) {
-            app.session.mark_paint_succeeded(render_id);
+        // Confirm CPU-side texture upload + draw command submission for this exact PaintFrameKey
+        // (render_id + load_generation + frame_index + transform_version).
+        if !app.session.is_paint_confirmed_for_frame(paint_key) {
+            app.session.mark_paint_succeeded_frame(paint_key);
         }
         app.mark_active_draw_submitted();
     }

@@ -32,11 +32,10 @@ use crate::image_engine::loader::{
     run_prefetched_probe_and_decode,
 };
 use crate::image_engine::{
-    ImageCache, LoadedImage, PREFETCH_BUDGET_SKIP_PREFIX, RenderFrames, build_transformed_render,
-    extract_frame_rgba,
+    ImageCache, LoadedImage, PREFETCH_BUDGET_SKIP_PREFIX, RenderFrames, extract_frame_rgba,
 };
 use crate::model::session::{
-    DeleteBlockReason, DeleteError, DisplaySession, RenderId, TransformTicket, TransformTracker,
+    DeleteBlockReason, DeleteError, DisplaySession, PaintFrameKey, RenderId, TransformTracker,
 };
 use crate::model::{FitMode, ThemeMode, TransformState, ViewportState};
 use crate::ui::canvas::render_canvas_layer;
@@ -212,10 +211,6 @@ enum BgEvent {
         epoch: u64,
         outcome: Option<(LoadKey, Result<LoadedImage, String>)>,
     },
-    TransformDone {
-        ticket: TransformTicket,
-        render: Arc<RenderFrames>,
-    },
     DialogPicked(PathBuf),
 }
 
@@ -303,7 +298,6 @@ pub struct LuminaApp {
 
     pub active_image: Option<LoadedImage>,
     pub active_render: Option<Arc<RenderFrames>>,
-    transformed_render: Option<Arc<RenderFrames>>,
     gpu_textures: HashMap<(RenderId, usize), TextureHandle>,
 
     pub transform_tracker: TransformTracker,
@@ -412,7 +406,6 @@ impl LuminaApp {
             inflight_prefetch_paths: HashSet::new(),
             active_image: None,
             active_render: None,
-            transformed_render: None,
             gpu_textures: HashMap::new(),
             transform_tracker: TransformTracker::default(),
             viewport: ViewportState::default(),
@@ -606,6 +599,20 @@ impl LuminaApp {
         self.transform_tracker.applied
     }
 
+    /// Snapshot of the orientation bound to the currently displayed frame (used for clipboard copy).
+    pub fn displayed_transform_snapshot(&self) -> TransformState {
+        self.transform_tracker.applied
+    }
+
+    fn current_paint_frame_key(&self, render_id: RenderId) -> PaintFrameKey {
+        PaintFrameKey {
+            render_id,
+            load_generation: self.session.load_generation,
+            frame_index: self.current_frame,
+            transform_version: self.transform_tracker.transform_version,
+        }
+    }
+
     pub fn actionable_displayed_path(&self) -> Option<&Path> {
         if self.active_image.is_none() {
             return None;
@@ -650,31 +657,35 @@ impl LuminaApp {
         }
     }
 
-    /// Ensures the current frame of `active_render` is uploaded to OpenGL GPU memory,
+    /// Ensures the current frame of `base_render` is uploaded to OpenGL GPU memory,
     /// strictly enforcing `max_texture_side` and recording R2-02 paint failure on error.
+    /// Always reuses `(base_render.id, frame_idx)` across all rotations/flips (PERF-02!).
     pub fn ensure_active_frame_texture(
         &mut self,
         ctx: &egui::Context,
-    ) -> Option<(RenderId, TextureId, bool, u32, u32)> {
+    ) -> Option<(PaintFrameKey, TextureId, bool, u32, u32, TransformState)> {
         let active = self.active_image.as_ref()?;
-        let render = self
-            .active_render
-            .clone()
-            .unwrap_or_else(|| active.base_render.clone());
+        let render = active.base_render.clone();
         let has_alpha = active.metadata.has_alpha;
-        let (eff_w, eff_h) = self
-            .applied_transform()
-            .effective_dimensions(active.metadata.width, active.metadata.height);
+        let transform = self.applied_transform();
+        let (eff_w, eff_h) =
+            transform.effective_dimensions(active.metadata.width, active.metadata.height);
         let frame_idx = self
             .current_frame
             .min(render.frame_count().saturating_sub(1));
+        let paint_key = PaintFrameKey {
+            render_id: render.id,
+            load_generation: self.session.load_generation,
+            frame_index: frame_idx,
+            transform_version: self.transform_tracker.transform_version,
+        };
         let key = (render.id, frame_idx);
 
         if let Some(handle) = self.gpu_textures.get(&key) {
             if !self.active_req_drawn {
                 crate::startup_prof::mark_req(self.active_req_id, "tex_cache_hit");
             }
-            return Some((render.id, handle.id(), has_alpha, eff_w, eff_h));
+            return Some((paint_key, handle.id(), has_alpha, eff_w, eff_h, transform));
         }
 
         let (fw, fh) = render.size(frame_idx);
@@ -682,7 +693,7 @@ impl LuminaApp {
         if fw == 0 || fh == 0 || fw as usize > max_side || fh as usize > max_side {
             let msg =
                 format!("GPU 纹理尺寸超出显卡限制（{fw} × {fh} px > OpenGL 上限 {max_side} px）");
-            self.session.mark_paint_failed(render.id, msg);
+            self.session.mark_paint_failed_frame(paint_key, msg);
             return None;
         }
 
@@ -693,7 +704,7 @@ impl LuminaApp {
         );
         let Some(color_img) = render.to_color_image(frame_idx) else {
             self.session
-                .mark_paint_failed(render.id, "无法构建 GPU 纹理图像数据".to_string());
+                .mark_paint_failed_frame(paint_key, "无法构建 GPU 纹理图像数据".to_string());
             return None;
         };
 
@@ -714,7 +725,7 @@ impl LuminaApp {
             format!("{}B", handle.byte_size()),
         );
         self.gpu_textures.insert(key, handle);
-        Some((render.id, tex_id, has_alpha, eff_w, eff_h))
+        Some((paint_key, tex_id, has_alpha, eff_w, eff_h, transform))
     }
 
     // ---- Standby Hide & Zero-Stale-Frame Warm Wake ----
@@ -1106,31 +1117,6 @@ impl LuminaApp {
                         }
                     }
                 }
-                BgEvent::TransformDone { ticket, render } => {
-                    if !self.transform_tracker.commit(
-                        ticket,
-                        self.session.load_generation,
-                        self.session.displayed_base_image_id,
-                    ) {
-                        // Rejected stale/mismatched transform -> drop immediately
-                        continue;
-                    }
-                    if let Some(old_tx) = self.transformed_render.take() {
-                        self.drop_gpu_textures_for(old_tx.id);
-                    }
-                    self.session.set_active_render_id(render.id);
-                    self.active_render = Some(render.clone());
-                    self.transformed_render = Some(render);
-                    if let Some(active) = self.active_image.as_ref() {
-                        let (ew, eh) = self
-                            .applied_transform()
-                            .effective_dimensions(active.metadata.width, active.metadata.height);
-                        if self.viewport.fit_mode == FitMode::FitToWindow {
-                            self.sync_fit_for_dimensions(ew, eh);
-                        }
-                    }
-                    self.bump_visual_revision();
-                }
                 BgEvent::DialogPicked(path) => {
                     self.open_path(&path, ctx);
                 }
@@ -1175,9 +1161,6 @@ impl LuminaApp {
         self.active_load = None;
         self.load_started_at = None;
         self.show_loading_badge = false;
-        if let Some(old_tx) = self.transformed_render.take() {
-            self.drop_gpu_textures_for(old_tx.id);
-        }
         if let Some(old_active) = self.active_render.take() {
             self.drop_gpu_textures_for(old_active.id);
         }
@@ -1528,9 +1511,6 @@ impl LuminaApp {
                     self.show_loading_badge = false;
                     self.blank_for_standby = false;
                     self.transform_tracker.reset();
-                    if let Some(old_tx) = self.transformed_render.take() {
-                        self.drop_gpu_textures_for(old_tx.id);
-                    }
                     if let Some(old_act) = self.active_render.take() {
                         self.drop_gpu_textures_for(old_act.id);
                     }
@@ -1558,13 +1538,11 @@ impl LuminaApp {
         self.current_frame = 0;
         self.animation_playing = true;
         self.last_frame_advance = Instant::now();
-        if let Some(old_tx) = self.transformed_render.take() {
-            self.drop_gpu_textures_for(old_tx.id);
-        }
 
         let preview_note = loaded.metadata.preview_note.clone();
         self.sync_fit_for_dimensions(loaded.metadata.width, loaded.metadata.height);
-        self.session.set_active_render_id(loaded.base_render.id);
+        let paint_key = self.current_paint_frame_key(loaded.base_render.id);
+        self.session.set_active_frame_state(paint_key);
         self.active_render = Some(loaded.base_render.clone());
         self.active_image = Some(loaded);
 
@@ -1723,49 +1701,44 @@ impl LuminaApp {
     }
 
     fn request_transform_change(&mut self, new_transform: TransformState, ctx: &egui::Context) {
-        let Some((base_render, delays, w, h)) = self.active_image.as_ref().map(|a| {
-            (
-                a.base_render.clone(),
-                a.frame_delays_ms.clone(),
-                a.metadata.width,
-                a.metadata.height,
-            )
-        }) else {
+        let Some((base_id, w, h)) = self
+            .active_image
+            .as_ref()
+            .map(|a| (a.base_render.id, a.metadata.width, a.metadata.height))
+        else {
             return;
         };
 
-        let ticket = match self.transform_tracker.request_checked(
+        let old_transform = self.applied_transform();
+        let Ok(_new_ver) = self.transform_tracker.apply_instant(
             &self.session,
             self.navigator.current().map(PathBuf::as_path),
-            base_render.id,
+            base_id,
             new_transform,
-        ) {
-            Err(_) => return,
-            Ok(None) => {
-                if let Some(old_tx) = self.transformed_render.take() {
-                    self.drop_gpu_textures_for(old_tx.id);
-                }
-                self.session.set_active_render_id(base_render.id);
-                self.active_render = Some(base_render);
-                if self.viewport.fit_mode == FitMode::FitToWindow {
-                    self.sync_fit_for_dimensions(w, h);
-                }
-                self.bump_visual_revision();
-                return;
-            }
-            Ok(Some(ticket)) => ticket,
+        ) else {
+            return;
         };
 
-        let tx = self.bg_tx.clone();
-        let ctx_wake = ctx.clone();
-        thread::Builder::new()
-            .name("lumina-transform".into())
-            .spawn(move || {
-                let render = build_transformed_render(&base_render, &delays, ticket.transform);
-                let _ = tx.send(BgEvent::TransformDone { ticket, render });
-                ctx_wake.request_repaint();
-            })
-            .ok();
+        let req_id = crate::startup_prof::next_request_id();
+        self.active_req_id = req_id;
+        self.active_req_drawn = false;
+        crate::startup_prof::mark_req(req_id, "gpu_transform_applied");
+
+        // Bind a fresh PaintFrameKey for the new transform_version while reusing the exact same
+        // underlying base GPU texture (0 pixel copies, 0 worker threads, 0 texture uploads!).
+        let paint_key = self.current_paint_frame_key(base_id);
+        self.session.set_active_frame_state(paint_key);
+
+        if self.viewport.fit_mode == FitMode::FitToWindow {
+            let (ew, eh) = new_transform.effective_dimensions(w, h);
+            self.sync_fit_for_dimensions(ew, eh);
+        } else {
+            self.viewport
+                .adjust_pan_for_transform_change(old_transform, new_transform);
+        }
+        self.bump_visual_revision();
+        self.bump_chrome_activity();
+        ctx.request_repaint();
     }
 
     pub fn toggle_animation(&mut self) {
@@ -1948,7 +1921,7 @@ impl LuminaApp {
         let Some((w, h, rgba)) = extract_frame_rgba(
             &active.base_render,
             self.current_frame,
-            self.desired_transform(),
+            self.displayed_transform_snapshot(),
         ) else {
             return;
         };
@@ -2008,9 +1981,6 @@ impl LuminaApp {
                 self.active_load = None;
                 let removed = self.cache.remove_path(&outcome.deleted_path);
                 self.drop_evicted_textures(removed);
-                if let Some(old_tx) = self.transformed_render.take() {
-                    self.drop_gpu_textures_for(old_tx.id);
-                }
                 if let Some(old_act) = self.active_render.take() {
                     self.drop_gpu_textures_for(old_act.id);
                 }
@@ -2191,6 +2161,9 @@ impl LuminaApp {
                     if elapsed >= delay {
                         self.current_frame = (self.current_frame + 1) % count;
                         self.last_frame_advance = now;
+                        let base_id = active.base_render.id;
+                        let paint_key = self.current_paint_frame_key(base_id);
+                        self.session.set_active_frame_state(paint_key);
                         ctx.request_repaint_after(delay);
                     } else {
                         ctx.request_repaint_after(delay - elapsed);

@@ -63,6 +63,53 @@ impl TransformState {
             (width, height)
         }
     }
+
+    /// Maps a centered source-image vector `(x, y)` (x right, y down) into centered screen space
+    /// using the exact `apply_transform` semantics: rotate CW first, then `flip_h`, then `flip_v`.
+    pub fn forward_vec(self, x: f32, y: f32) -> (f32, f32) {
+        let (mut rx, mut ry) = match self.rotation {
+            Rotation::Deg0 => (x, y),
+            Rotation::Deg90 => (-y, x),
+            Rotation::Deg180 => (-x, -y),
+            Rotation::Deg270 => (y, -x),
+        };
+        if self.flip_h {
+            rx = -rx;
+        }
+        if self.flip_v {
+            ry = -ry;
+        }
+        (rx, ry)
+    }
+
+    /// Exact inverse of `forward_vec`: maps a centered screen vector `(sx, sy)` back into
+    /// centered source-texture space (undo `flip_v`, undo `flip_h`, undo rotation).
+    pub fn inverse_vec(self, sx: f32, sy: f32) -> (f32, f32) {
+        let x1 = if self.flip_h { -sx } else { sx };
+        let y1 = if self.flip_v { -sy } else { sy };
+        match self.rotation {
+            Rotation::Deg0 => (x1, y1),
+            Rotation::Deg90 => (y1, -x1),
+            Rotation::Deg180 => (-x1, -y1),
+            Rotation::Deg270 => (-y1, x1),
+        }
+    }
+
+    /// Computes source texture UV `(u, v) ∈ [0, 1]²` corresponding to screen-space corner `(sx, sy)`.
+    pub fn uv_for_screen_point(self, sx: f32, sy: f32) -> (f32, f32) {
+        let (ux, uy) = self.inverse_vec(sx - 0.5, sy - 0.5);
+        (ux + 0.5, uy + 0.5)
+    }
+
+    /// Source texture UVs for fixed screen quad corners `[TL(0,0), TR(1,0), BR(1,1), BL(0,1)]`.
+    pub fn uv_corners(self) -> [(f32, f32); 4] {
+        [
+            self.uv_for_screen_point(0.0, 0.0),
+            self.uv_for_screen_point(1.0, 0.0),
+            self.uv_for_screen_point(1.0, 1.0),
+            self.uv_for_screen_point(0.0, 1.0),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,6 +203,23 @@ impl ViewportState {
         if self.fit_mode == FitMode::FitToWindow {
             self.fit_mode = FitMode::FreeZoom;
         }
+    }
+
+    /// Transforms manual pan offset when rotating/flipping so the exact image location currently
+    /// centered in the user's viewport remains locked in place.
+    pub fn adjust_pan_for_transform_change(
+        &mut self,
+        old_transform: TransformState,
+        new_transform: TransformState,
+    ) {
+        if self.fit_mode == FitMode::FitToWindow {
+            return;
+        }
+        // Viewport center relative to image center in old screen space is (-pan_x, -pan_y)
+        let (img_x, img_y) = old_transform.inverse_vec(-self.pan_x, -self.pan_y);
+        let (new_sx, new_sy) = new_transform.forward_vec(img_x, img_y);
+        self.pan_x = -new_sx;
+        self.pan_y = -new_sy;
     }
 
     pub fn zoom_percent(&self) -> u32 {

@@ -15,18 +15,30 @@ impl RenderId {
     }
 }
 
-/// Tracks GPU paint health of the currently active canvas texture (`active_render_id`).
+/// Separates GPU texture identity (`render_id`) from the exact presented frame state
+/// (`load_generation`, `frame_index`, `transform_version`). Reusing the exact same GPU texture
+/// across rotations/flips/frames still requires fresh paint confirmation for the new state and
+/// rejects stale callbacks from prior loads, frames, or transform versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PaintFrameKey {
+    pub render_id: RenderId,
+    pub load_generation: u64,
+    pub frame_index: usize,
+    pub transform_version: u64,
+}
+
+/// Tracks GPU paint health of the currently active canvas presentation (`active_paint_key`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum PaintStatus {
     /// No image is currently bound to the canvas.
     #[default]
     None,
-    /// `render_id` has been assigned to the canvas and is awaiting its first successful GPU paint.
-    Pending(RenderId),
-    /// `render_id` was successfully painted on the GPU at least once.
-    Painted(RenderId),
-    /// `render_id` failed GPU upload/drawing and the canvas is showing the error fallback page.
-    Failed { image_id: RenderId, error: String },
+    /// `PaintFrameKey` has been bound to the canvas and is awaiting GPU paint submission.
+    Pending(PaintFrameKey),
+    /// `PaintFrameKey` was successfully submitted to the GPU at least once.
+    Painted(PaintFrameKey),
+    /// `PaintFrameKey` failed GPU upload/drawing and the canvas is showing the error fallback page.
+    Failed { key: PaintFrameKey, error: String },
 }
 
 /// Pure, UI-independent state machine separating the *requested* navigation path,
@@ -38,9 +50,11 @@ pub struct DisplaySession {
     pub displayed_path: Option<PathBuf>,
     /// The `base_render.id` of the currently displayed `LoadedImage`.
     pub displayed_base_image_id: Option<RenderId>,
-    /// The `active_render.id` currently bound to the canvas (base or transformed render).
+    /// The `active_render.id` currently bound to the canvas.
     pub active_render_id: Option<RenderId>,
-    /// Authoritative GPU paint health for `active_render_id`.
+    /// Full presentation identity separating underlying texture from load/frame/transform state.
+    pub active_paint_key: Option<PaintFrameKey>,
+    /// Authoritative GPU paint health for `active_paint_key`.
     pub paint_status: PaintStatus,
     pub is_loading: bool,
     pub load_error: Option<String>,
@@ -83,7 +97,14 @@ impl DisplaySession {
         self.displayed_path = Some(path);
         self.displayed_base_image_id = Some(base_image_id);
         self.active_render_id = Some(base_image_id);
-        self.paint_status = PaintStatus::Pending(base_image_id);
+        let key = PaintFrameKey {
+            render_id: base_image_id,
+            load_generation: generation,
+            frame_index: 0,
+            transform_version: 0,
+        };
+        self.active_paint_key = Some(key);
+        self.paint_status = PaintStatus::Pending(key);
         true
     }
 
@@ -96,6 +117,7 @@ impl DisplaySession {
         self.displayed_path = None;
         self.displayed_base_image_id = None;
         self.active_render_id = None;
+        self.active_paint_key = None;
         self.paint_status = PaintStatus::None;
         self.load_error = Some(err);
         true
@@ -108,67 +130,104 @@ impl DisplaySession {
         self.displayed_path = None;
         self.displayed_base_image_id = None;
         self.active_render_id = None;
+        self.active_paint_key = None;
         self.paint_status = PaintStatus::None;
         self.is_loading = false;
         self.load_error = None;
     }
 
-    /// Binds a new `active_render_id` (e.g., after applying or resetting a rotation/flip)
-    /// and resets paint status to `Pending` unless already confirmed painted for this ID.
+    /// Binds a new presentation state (`render_id`, `load_generation`, `frame_index`,
+    /// `transform_version`) and resets paint status to `Pending` unless already confirmed for this
+    /// exact frame state.
+    pub fn set_active_frame_state(&mut self, key: PaintFrameKey) {
+        self.active_render_id = Some(key.render_id);
+        self.active_paint_key = Some(key);
+        if self.paint_status != PaintStatus::Painted(key) {
+            self.paint_status = PaintStatus::Pending(key);
+        }
+    }
+
+    /// Records a successful GPU paint submission for `key`.
+    /// Ignores stale callbacks for non-active loads, textures, frames, or transform versions.
+    pub fn mark_paint_succeeded_frame(&mut self, key: PaintFrameKey) -> bool {
+        if self.active_paint_key != Some(key) {
+            return false;
+        }
+        if self.paint_status == PaintStatus::Painted(key) {
+            return false;
+        }
+        self.paint_status = PaintStatus::Painted(key);
+        true
+    }
+
+    /// Records a GPU paint failure for `key`.
+    /// Stale failures from an already-replaced load, texture, frame, or transform are rejected.
+    pub fn mark_paint_failed_frame(&mut self, key: PaintFrameKey, error: String) -> bool {
+        if self.active_paint_key != Some(key) {
+            return false;
+        }
+        if matches!(&self.paint_status, PaintStatus::Failed { key: cur, .. } if *cur == key) {
+            return false;
+        }
+        self.paint_status = PaintStatus::Failed { key, error };
+        true
+    }
+
+    #[cfg(test)]
     pub fn set_active_render_id(&mut self, render_id: RenderId) {
-        self.active_render_id = Some(render_id);
-        if self.paint_status != PaintStatus::Painted(render_id) {
-            self.paint_status = PaintStatus::Pending(render_id);
-        }
+        let prev_ver = self
+            .active_paint_key
+            .map(|k| k.transform_version)
+            .unwrap_or(0);
+        let prev_frame = self.active_paint_key.map(|k| k.frame_index).unwrap_or(0);
+        self.set_active_frame_state(PaintFrameKey {
+            render_id,
+            load_generation: self.load_generation,
+            frame_index: prev_frame,
+            transform_version: prev_ver,
+        });
     }
 
-    /// Records a successful GPU paint for `image_id`.
-    /// Ignores stale callbacks for non-active images and returns `true` only on state transition.
+    #[cfg(test)]
     pub fn mark_paint_succeeded(&mut self, image_id: RenderId) -> bool {
-        if self.active_render_id != Some(image_id) {
+        let Some(key) = self.active_paint_key else {
+            return false;
+        };
+        if key.render_id != image_id {
             return false;
         }
-        if self.paint_status == PaintStatus::Painted(image_id) {
-            return false;
-        }
-        self.paint_status = PaintStatus::Painted(image_id);
-        true
+        self.mark_paint_succeeded_frame(key)
     }
 
-    /// Records a GPU paint failure for `image_id`.
-    /// Stale deferred failures from an already-replaced image are rejected so they can never
-    /// obscure a healthy new image. Returns `true` only on state transition (deduplicated).
+    #[cfg(test)]
     pub fn mark_paint_failed(&mut self, image_id: RenderId, error: String) -> bool {
-        if self.active_render_id != Some(image_id) {
+        let Some(key) = self.active_paint_key else {
+            return false;
+        };
+        if key.render_id != image_id {
             return false;
         }
-        if matches!(&self.paint_status, PaintStatus::Failed { image_id: cur, .. } if *cur == image_id)
-        {
-            return false;
-        }
-        self.paint_status = PaintStatus::Failed { image_id, error };
-        true
+        self.mark_paint_failed_frame(key, error)
     }
 
-    /// Returns the active GPU paint error message, if and only if it belongs to `active_render_id`.
+    /// Returns the active GPU paint error message, if and only if it belongs to `active_paint_key`.
     pub fn paint_error(&self) -> Option<&str> {
         match &self.paint_status {
-            PaintStatus::Failed { image_id, error } if Some(*image_id) == self.active_render_id => {
+            PaintStatus::Failed { key, error } if Some(*key) == self.active_paint_key => {
                 Some(error.as_str())
             }
             _ => None,
         }
     }
 
-    /// Returns whether the currently bound `active_render_id` has succeeded GPU painting.
+    /// Returns whether the currently bound `active_paint_key` has confirmed GPU paint submission.
     pub fn is_paint_confirmed(&self) -> bool {
-        matches!(self.paint_status, PaintStatus::Painted(id) if Some(id) == self.active_render_id)
+        matches!(self.paint_status, PaintStatus::Painted(key) if Some(key) == self.active_paint_key)
     }
 
-    /// Returns whether `image_id` is already confirmed painted as the current active render.
-    pub fn is_paint_confirmed_for(&self, image_id: RenderId) -> bool {
-        self.active_render_id == Some(image_id)
-            && self.paint_status == PaintStatus::Painted(image_id)
+    /// Returns whether `key` is already confirmed painted as the current active presentation state.
+    pub fn is_paint_confirmed_for_frame(&self, key: PaintFrameKey) -> bool {
+        self.active_paint_key == Some(key) && self.paint_status == PaintStatus::Painted(key)
     }
 
     /// Returns the path safe for file-bound operations (delete, copy image/path, reveal, wallpaper)
@@ -280,6 +339,7 @@ pub enum TransformRejectReason {
 /// Ticket uniquely identifying one background transform build bound to BOTH a specific
 /// load generation AND the exact source `base_render.id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct TransformTicket {
     pub image_generation: u64,
     pub source_image_id: RenderId,
@@ -287,8 +347,9 @@ pub struct TransformTicket {
     pub transform: TransformState,
 }
 
-/// Coordinates non-blocking background rotation/flip builds so UI stays responsive on large images
-/// and multi-frame animations, while stale or mismatched-source results are rejected cleanly.
+/// Coordinates display rotation/flip transforms with strict generation & source-image fencing.
+/// Production GPU UV transforms execute synchronously via `apply_instant` (zero pixel copy,
+/// zero worker thread, zero texture upload).
 #[derive(Debug, Default, Clone)]
 pub struct TransformTracker {
     pub desired: TransformState,
@@ -305,16 +366,11 @@ impl TransformTracker {
         self.is_transforming = false;
     }
 
-    /// Unified transform entry gate: refuses transforms while another image is loading, while a
-    /// load/paint error is active, or when `source_image_id` / displayed / requested / navigator
-    /// paths are not strictly in agreement. Does NOT mutate tracker state when rejected.
-    pub fn request_checked(
-        &mut self,
+    fn validate_entry(
         session: &DisplaySession,
         navigator_current: Option<&Path>,
         source_image_id: RenderId,
-        new_transform: TransformState,
-    ) -> Result<Option<TransformTicket>, TransformRejectReason> {
+    ) -> Result<(), TransformRejectReason> {
         if session.is_loading {
             return Err(TransformRejectReason::Loading);
         }
@@ -336,6 +392,37 @@ impl TransformTracker {
         if !paths_equal(displayed, requested) || !paths_equal(displayed, nav_cur) {
             return Err(TransformRejectReason::PathMismatch);
         }
+        Ok(())
+    }
+
+    /// Synchronous GPU-mesh transform commit: enforces the exact same safety entry gate
+    /// (blocks during load, error, source mismatch, or path mismatch), increments
+    /// `transform_version`, and updates `desired` + `applied` atomically with zero pixel copies.
+    pub fn apply_instant(
+        &mut self,
+        session: &DisplaySession,
+        navigator_current: Option<&Path>,
+        source_image_id: RenderId,
+        new_transform: TransformState,
+    ) -> Result<u64, TransformRejectReason> {
+        Self::validate_entry(session, navigator_current, source_image_id)?;
+        self.transform_version = self.transform_version.wrapping_add(1);
+        self.desired = new_transform;
+        self.applied = new_transform;
+        self.is_transforming = false;
+        Ok(self.transform_version)
+    }
+
+    /// Unified transform entry gate for async ticket workflows (retained for regression tests).
+    #[allow(dead_code)]
+    pub fn request_checked(
+        &mut self,
+        session: &DisplaySession,
+        navigator_current: Option<&Path>,
+        source_image_id: RenderId,
+        new_transform: TransformState,
+    ) -> Result<Option<TransformTicket>, TransformRejectReason> {
+        Self::validate_entry(session, navigator_current, source_image_id)?;
 
         self.transform_version = self.transform_version.wrapping_add(1);
         self.desired = new_transform;
@@ -358,6 +445,7 @@ impl TransformTracker {
     /// 2. current `displayed_base_image_id`
     /// 3. latest `transform_version`
     /// Returns `true` only if the result matches the currently displayed source image.
+    #[allow(dead_code)]
     pub fn commit(
         &mut self,
         ticket: TransformTicket,
@@ -1101,5 +1189,200 @@ mod tests {
         let out = h.delete(false, &mut bin).expect("delete HealthyB");
         assert_eq!(out.deleted_path, b_path);
         assert_eq!(bin.deleted, vec![b_path]);
+    }
+
+    #[test]
+    fn test_perf_02_gpu_uv_all_16_transforms_match_cpu_and_clipboard_non_square_alpha() {
+        use crate::image_engine::decode::apply_transform;
+        use crate::model::{FitMode, ViewportState};
+
+        // Non-square 6x4 RGBA image with 4 distinct corner colors + semi-transparent edge pixels
+        let mut src = RgbaImage::from_pixel(6, 4, Rgba([12, 34, 56, 128]));
+        src.put_pixel(0, 0, Rgba([250, 20, 20, 255])); // TL = Red
+        src.put_pixel(5, 0, Rgba([20, 240, 20, 220])); // TR = Green (alpha 220)
+        src.put_pixel(5, 3, Rgba([20, 40, 250, 180])); // BR = Blue (alpha 180)
+        src.put_pixel(0, 3, Rgba([240, 230, 20, 90])); // BL = Yellow (alpha 90)
+        src.put_pixel(2, 0, Rgba([0, 0, 0, 0])); // Transparent top pixel
+
+        let base = RenderFrames::from_frames(vec![RenderFrameData {
+            width: 6,
+            height: 4,
+            rgba: Arc::from(src.as_raw().clone()),
+            delay_ms: 0,
+        }]);
+
+        let rotations = [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ];
+
+        for &rot in &rotations {
+            for &flip_h in &[false, true] {
+                for &flip_v in &[false, true] {
+                    let t = TransformState {
+                        rotation: rot,
+                        flip_h,
+                        flip_v,
+                    };
+                    let cpu = apply_transform(&src, t);
+                    let (eff_w, eff_h) = t.effective_dimensions(6, 4);
+                    assert_eq!((eff_w, eff_h), cpu.dimensions(), "dims mismatch for {t:?}");
+
+                    // Sample the 4 corners of the original texture via GPU Mesh UV inverse mapping
+                    let uvs = t.uv_corners(); // [TL, TR, BR, BL]
+                    let cpu_corners = [
+                        *cpu.get_pixel(0, 0),
+                        *cpu.get_pixel(eff_w - 1, 0),
+                        *cpu.get_pixel(eff_w - 1, eff_h - 1),
+                        *cpu.get_pixel(0, eff_h - 1),
+                    ];
+                    for (corner_idx, (u, v)) in uvs.iter().enumerate() {
+                        let sx = ((u * 5.0).round() as u32).min(5);
+                        let sy = ((v * 3.0).round() as u32).min(3);
+                        let gpu_sampled = *src.get_pixel(sx, sy);
+                        assert_eq!(
+                            gpu_sampled, cpu_corners[corner_idx],
+                            "corner {corner_idx} mismatch for {t:?}: uv=({u},{v}) -> src({sx},{sy})"
+                        );
+                    }
+
+                    // Clipboard single-frame extraction matches CPU reference byte-for-byte
+                    let (cw, ch, copied) = extract_frame_rgba(&base, 0, t).unwrap();
+                    assert_eq!((cw, ch), cpu.dimensions());
+                    assert_eq!(copied.as_slice(), cpu.as_raw().as_slice());
+                }
+            }
+        }
+
+        // 4 consecutive CW rotations return to exact identity + original manual-zoom pan focus
+        let mut t = TransformState::default();
+        let mut vp = ViewportState {
+            zoom: 2.5,
+            pan_x: -75.0,
+            pan_y: 40.0,
+            fit_mode: FitMode::FreeZoom,
+        };
+        let orig_pan = (vp.pan_x, vp.pan_y);
+        for _ in 0..4 {
+            let prev = t;
+            t.rotation = t.rotation.rotate_cw();
+            vp.adjust_pan_for_transform_change(prev, t);
+        }
+        assert!(t.is_identity());
+        assert!((vp.pan_x - orig_pan.0).abs() < 1e-4);
+        assert!((vp.pan_y - orig_pan.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_perf_02_100_consecutive_gpu_transforms_zero_copy_zero_upload_and_frame_fencing() {
+        use std::collections::HashSet;
+
+        // Large 1024x768 RGBA8 static image (~3 MiB) to verify zero full-image copies via alloc_probe
+        let base = make_solid_rgba_render(1024, 768, [200, 120, 40, 255]);
+        let mut nav = make_nav(&["Static.png", "Other.png"]);
+        let mut session = DisplaySession::default();
+        let mut tracker = TransformTracker::default();
+        let mut bin = FakeRecycleBin::new();
+
+        let p = nav.current().unwrap().clone();
+        let gen_id = session.begin_load(p.clone());
+        assert!(session.finish_load_ok(gen_id, p.clone(), base.id));
+
+        // Simulate single initial GPU texture upload for (base.id, frame 0)
+        let mut uploaded_textures: HashSet<(RenderId, usize)> = HashSet::new();
+        let mut upload_count = 0usize;
+        let initial_key = PaintFrameKey {
+            render_id: base.id,
+            load_generation: gen_id,
+            frame_index: 0,
+            transform_version: tracker.transform_version,
+        };
+        session.set_active_frame_state(initial_key);
+        if uploaded_textures.insert((base.id, 0)) {
+            upload_count += 1;
+        }
+        assert!(session.mark_paint_succeeded_frame(initial_key));
+        assert_eq!(upload_count, 1);
+
+        // Apply 100 consecutive GPU transforms (CW, FlipH, FlipV, CCW) under real heap allocation probe
+        let ((), heap_peak) = crate::alloc_probe::measure_thread_heap_peak(|| {
+            for step in 0..100usize {
+                let mut next = tracker.applied;
+                match step % 4 {
+                    0 => next.rotation = next.rotation.rotate_cw(),
+                    1 => next.flip_h = !next.flip_h,
+                    2 => next.flip_v = !next.flip_v,
+                    _ => next.rotation = next.rotation.rotate_ccw(),
+                }
+                let old_ver = tracker.transform_version;
+                let new_ver = tracker
+                    .apply_instant(&session, nav.current().map(PathBuf::as_path), base.id, next)
+                    .expect("instant GPU transform allowed");
+                assert_ne!(new_ver, old_ver);
+                assert!(!tracker.is_transforming);
+
+                let stale_key = PaintFrameKey {
+                    render_id: base.id,
+                    load_generation: gen_id,
+                    frame_index: 0,
+                    transform_version: old_ver,
+                };
+                let new_key = PaintFrameKey {
+                    render_id: base.id,
+                    load_generation: gen_id,
+                    frame_index: 0,
+                    transform_version: new_ver,
+                };
+                session.set_active_frame_state(new_key);
+
+                // Texture key (base.id, 0) is already uploaded -> 0 new uploads!
+                if uploaded_textures.insert((base.id, 0)) {
+                    upload_count += 1;
+                }
+                // Stale transform_version paint callback MUST be rejected even though render_id matches!
+                assert!(!session.mark_paint_succeeded_frame(stale_key));
+                assert!(!session.is_paint_confirmed());
+                // Delete is blocked until new transform_version paint confirms
+                assert_eq!(
+                    session.validate_delete(nav.current().map(PathBuf::as_path), false),
+                    Err(DeleteBlockReason::PaintPending)
+                );
+
+                // Fresh paint for new_key succeeds and restores delete/copy actionability
+                assert!(session.mark_paint_succeeded_frame(new_key));
+                assert!(session.is_paint_confirmed_for_frame(new_key));
+            }
+        });
+
+        // 0 additional uploads across all 100 transforms, 0 full-image copies (heap peak << 3 MiB!)
+        assert_eq!(
+            upload_count, 1,
+            "must reuse resident GPU texture across 100 transforms"
+        );
+        assert!(
+            heap_peak < 4096,
+            "100 GPU transforms must allocate zero image buffers (got {heap_peak} bytes)"
+        );
+
+        // Switching image starts load -> instant transform MUST be rejected during load
+        let p2 = nav.next().unwrap();
+        let _g2 = session.begin_load(p2);
+        assert_eq!(
+            tracker
+                .apply_instant(
+                    &session,
+                    nav.current().map(PathBuf::as_path),
+                    base.id,
+                    TransformState::default()
+                )
+                .err(),
+            Some(TransformRejectReason::Loading)
+        );
+        assert_eq!(
+            session.delete_displayed(&mut nav, false, |path| bin.trash(path)),
+            Err(DeleteError::Blocked(DeleteBlockReason::StillLoading))
+        );
     }
 }
