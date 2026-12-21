@@ -265,7 +265,7 @@ pub fn render_bottom_dock(app: &mut LuminaApp, ctx: &egui::Context, palette: &Vi
                         )
                         .clicked()
                         {
-                            app.toggle_animation();
+                            app.toggle_animation(ui.ctx());
                         }
                     }
 

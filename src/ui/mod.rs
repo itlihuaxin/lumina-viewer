@@ -43,7 +43,9 @@ use crate::image_engine::{
 use crate::model::session::{
     DeleteBlockReason, DeleteError, DisplaySession, PaintFrameKey, RenderId, TransformTracker,
 };
-use crate::model::{FitMode, ThemeMode, TransformState, ViewportState};
+use crate::model::{
+    AnimationClock, FitMode, SmoothZoomAnim, ThemeMode, TransformState, ViewportState,
+};
 use crate::ui::canvas::render_canvas_layer;
 use crate::ui::controls::{render_bottom_dock, render_side_nav_arrows, render_toast};
 use crate::ui::info_panel::render_info_panel;
@@ -517,9 +519,10 @@ pub struct LuminaApp {
 
     pub transform_tracker: TransformTracker,
     pub viewport: ViewportState,
+    zoom_anim: SmoothZoomAnim,
     pub current_frame: usize,
     pub animation_playing: bool,
-    last_frame_advance: Instant,
+    anim_clock: AnimationClock,
 
     pub theme_mode: ThemeMode,
     pub show_checkerboard: bool,
@@ -641,9 +644,10 @@ impl LuminaApp {
             prepared_upload: None,
             transform_tracker: TransformTracker::default(),
             viewport: ViewportState::default(),
+            zoom_anim: SmoothZoomAnim::default(),
             current_frame: 0,
             animation_playing: true,
-            last_frame_advance: now,
+            anim_clock: AnimationClock::default(),
             theme_mode,
             show_checkerboard,
             show_info_panel,
@@ -1147,6 +1151,11 @@ impl LuminaApp {
             windows_integration::activate_window_hwnd(hwnd);
         }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.zoom_anim.cancel();
+        if let Some(active) = self.active_image.as_ref() {
+            self.anim_clock
+                .resync(&active.frame_delays_ms, Instant::now());
+        }
         crate::startup_prof::mark_req(req_id, "warm_window_shown");
         crate::startup_prof::flush_async();
         self.pending_prof_flush = false;
@@ -1510,6 +1519,10 @@ impl LuminaApp {
         self.loader.invalidate_prefetches();
         self.inflight_prefetch_paths.clear();
         self.transform_tracker.reset();
+        self.zoom_anim.cancel();
+        self.current_frame = 0;
+        self.animation_playing = true;
+        self.anim_clock.reset(&[], Instant::now());
         self.active_load = None;
         self.pending_upload_key = None;
         self.prepared_upload = None;
@@ -1876,9 +1889,11 @@ impl LuminaApp {
         self.blank_for_standby = false;
         self.transform_tracker.reset();
         self.viewport = ViewportState::default();
+        self.zoom_anim.cancel();
         self.current_frame = 0;
         self.animation_playing = true;
-        self.last_frame_advance = Instant::now();
+        self.anim_clock
+            .reset(&loaded.frame_delays_ms, Instant::now());
 
         let preview_note = loaded.metadata.preview_note.clone();
         self.sync_fit_for_dimensions(loaded.metadata.width, loaded.metadata.height);
@@ -1965,12 +1980,33 @@ impl LuminaApp {
         }
     }
 
+    pub fn cancel_zoom_animation(&mut self) {
+        self.zoom_anim.cancel();
+    }
+
     pub fn zoom_step(&mut self, zoom_in: bool) {
-        self.viewport.zoom_step(zoom_in);
+        let factor = if zoom_in { 1.25 } else { 1.0 / 1.25 };
+        self.zoom_anim
+            .impulse(&mut self.viewport, factor, 0.0, 0.0, Instant::now());
         self.bump_chrome_activity();
     }
 
     pub fn zoom_around_screen_pos(&mut self, factor: f32, screen_pos: Pos2) {
+        let (vw, vh) = self.effective_canvas_size();
+        let center_x = self.canvas_rect.left() + vw * 0.5;
+        let center_y = self.canvas_rect.top() + vh * 0.5;
+        self.zoom_anim.impulse(
+            &mut self.viewport,
+            factor,
+            screen_pos.x - center_x,
+            screen_pos.y - center_y,
+            Instant::now(),
+        );
+        self.bump_chrome_activity();
+    }
+
+    pub fn zoom_around_screen_pos_immediate(&mut self, factor: f32, screen_pos: Pos2) {
+        self.zoom_anim.cancel();
         let (vw, vh) = self.effective_canvas_size();
         let center_x = self.canvas_rect.left() + vw * 0.5;
         let center_y = self.canvas_rect.top() + vh * 0.5;
@@ -1980,6 +2016,7 @@ impl LuminaApp {
     }
 
     pub fn fit_to_window(&mut self) {
+        self.zoom_anim.cancel();
         self.viewport.fit_mode = FitMode::FitToWindow;
         if let Some(active) = self.active_image.as_ref() {
             let (ew, eh) = self
@@ -1991,6 +2028,7 @@ impl LuminaApp {
     }
 
     pub fn fit_to_width(&mut self) {
+        self.zoom_anim.cancel();
         if let Some(active) = self.active_image.as_ref() {
             let (ew, eh) = self
                 .applied_transform()
@@ -2003,6 +2041,7 @@ impl LuminaApp {
     }
 
     pub fn scroll_fit_width(&mut self, delta_y_logical: f32) {
+        self.zoom_anim.cancel();
         if let Some(active) = self.active_image.as_ref() {
             let (_, eh) = self
                 .applied_transform()
@@ -2019,6 +2058,7 @@ impl LuminaApp {
     }
 
     pub fn set_actual_size(&mut self) {
+        self.zoom_anim.cancel();
         self.viewport.set_actual_size();
         self.bump_chrome_activity();
     }
@@ -2081,6 +2121,7 @@ impl LuminaApp {
 
         // Bind a fresh PaintFrameKey for the new transform_version while reusing the exact same
         // underlying base GPU texture (0 pixel copies, 0 worker threads, 0 texture uploads!).
+        self.zoom_anim.cancel();
         let paint_key = self.current_paint_frame_key(base_id);
         self.session.set_active_frame_state(paint_key);
 
@@ -2110,14 +2151,25 @@ impl LuminaApp {
         ctx.request_repaint();
     }
 
-    pub fn toggle_animation(&mut self) {
-        if self
+    pub fn toggle_animation(&mut self, ctx: &egui::Context) {
+        if let Some(delays) = self
             .active_image
             .as_ref()
-            .is_some_and(|a| a.metadata.is_animated)
+            .filter(|a| a.metadata.is_animated)
+            .map(|a| a.frame_delays_ms.clone())
         {
+            let now = Instant::now();
             self.animation_playing = !self.animation_playing;
-            self.last_frame_advance = Instant::now();
+            self.anim_clock
+                .set_playing(self.animation_playing, &delays, now);
+            if self.animation_playing && delays.len() > 1 {
+                let delay_ms = delays
+                    .get(self.current_frame % delays.len())
+                    .copied()
+                    .unwrap_or(80)
+                    .max(16);
+                ctx.request_repaint_after(Duration::from_millis(delay_ms as u64));
+            }
         } else {
             self.fit_to_window();
         }
@@ -2460,7 +2512,7 @@ impl LuminaApp {
                         (false, false, Key::H) if !repeat => self.flip_horizontal(ctx),
                         (false, false, Key::V) if !repeat => self.flip_vertical(ctx),
 
-                        (false, false, Key::Space) if !repeat => self.toggle_animation(),
+                        (false, false, Key::Space) if !repeat => self.toggle_animation(ctx),
 
                         (false, _, Key::F11) | (false, false, Key::Enter) if !repeat => {
                             self.toggle_fullscreen(ctx)
@@ -2540,30 +2592,29 @@ impl LuminaApp {
             }
         }
 
-        // 4. Animated GIF / WebP frame advancement
+        // 4. Interruptible smooth cursor-anchored zoom transition (~80 ms, stops cleanly on settle)
+        if self.zoom_anim.tick(&mut self.viewport, now) {
+            ctx.request_repaint();
+        }
+
+        // 5. Drift-free cumulative-deadline animated GIF / WebP frame advancement (UX-02)
         if self.standby == StandbyPhase::Visible && self.animation_playing {
-            if let Some(active) = self.active_image.as_ref() {
-                if active.metadata.is_animated && !active.frame_delays_ms.is_empty() {
-                    let count = active.frame_delays_ms.len();
-                    let delay_ms = active
-                        .frame_delays_ms
-                        .get(self.current_frame % count)
-                        .copied()
-                        .unwrap_or(80)
-                        .max(16);
-                    let delay = Duration::from_millis(delay_ms as u64);
-                    let elapsed = now.saturating_duration_since(self.last_frame_advance);
-                    if elapsed >= delay {
-                        self.current_frame = (self.current_frame + 1) % count;
-                        self.last_frame_advance = now;
-                        let base_id = active.base_render.id;
-                        let paint_key = self.current_paint_frame_key(base_id);
-                        self.session.set_active_frame_state(paint_key);
-                        ctx.request_repaint_after(delay);
-                    } else {
-                        ctx.request_repaint_after(delay - elapsed);
-                    }
+            let tick_info = self.active_image.as_ref().and_then(|active| {
+                if active.metadata.is_animated && active.frame_delays_ms.len() > 1 {
+                    self.anim_clock
+                        .tick(&active.frame_delays_ms, now)
+                        .map(|outcome| (outcome, active.base_render.id))
+                } else {
+                    None
                 }
+            });
+            if let Some((outcome, base_id)) = tick_info {
+                if outcome.advanced {
+                    self.current_frame = outcome.frame;
+                    let paint_key = self.current_paint_frame_key(base_id);
+                    self.session.set_active_frame_state(paint_key);
+                }
+                ctx.request_repaint_after(outcome.repaint_after);
             }
         }
     }
@@ -2711,6 +2762,11 @@ impl eframe::App for LuminaApp {
             render_info_panel(self, &ctx, &palette);
             render_toast(self, &ctx, &palette);
             handle_borderless_window_resize(&ctx);
+        }
+
+        // Continue requesting repaints ONLY while an interruptible smooth zoom transition is active
+        if self.zoom_anim.is_active() {
+            ctx.request_repaint();
         }
 
         // Mark current visual revision as rendered into OpenGL backbuffer

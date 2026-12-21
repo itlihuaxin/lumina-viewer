@@ -42,11 +42,13 @@ pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPal
 
     // Handle pointer interactions on canvas (only when not hovering floating menus)
     if response.drag_started_by(PointerButton::Primary) {
+        app.cancel_zoom_animation();
         app.is_dragging = true;
     }
     if response.dragged_by(PointerButton::Primary) {
         let delta = response.drag_delta();
         if delta.length_sq() > 0.0 {
+            app.cancel_zoom_animation();
             app.viewport.pan_by(delta.x, delta.y);
             app.bump_chrome_activity();
         }
@@ -73,7 +75,8 @@ pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPal
         });
 
         if (pinch_zoom - 1.0).abs() > 0.001 {
-            app.zoom_around_screen_pos(pinch_zoom, pointer_pos.unwrap_or(rect.center()));
+            // Trackpad pinch is already continuous per-frame -> apply 1:1 immediately
+            app.zoom_around_screen_pos_immediate(pinch_zoom, pointer_pos.unwrap_or(rect.center()));
         } else if scroll_y.abs() > 0.01 {
             if app.viewport.fit_mode == crate::model::FitMode::FitWidth && !ctrl_held {
                 // In long-screenshot FitWidth mode, plain mouse wheel scrolls vertically;
