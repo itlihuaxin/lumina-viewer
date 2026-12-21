@@ -141,10 +141,12 @@ pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPal
             StrokeKind::Inside,
         );
 
-        // Confirm first successful GPU paint for this RenderId (R2-02 gate)
+        // Confirm CPU-side texture upload + draw command submission for this RenderId (R2-02 gate).
+        // Note: this marks draw command submission, NOT GPU swap/display visibility (verified externally).
         if !app.session.is_paint_confirmed_for(render_id) {
             app.session.mark_paint_succeeded(render_id);
         }
+        app.mark_active_draw_submitted();
     }
 
     // Subtle status pill when loading >120ms or transforming in background

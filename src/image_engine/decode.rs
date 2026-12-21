@@ -148,13 +148,32 @@ pub fn decode_image_file_with_budget(
     budget: &DecodeBudget,
     role: DecodeRole,
 ) -> Result<DecodedImage, String> {
-    decode_image_file_with_budget_report(path, budget, role).map(|(img, _)| img)
+    decode_image_file_with_budget_report_prof(path, budget, role, 0).map(|(img, _)| img)
 }
 
+pub fn decode_image_file_with_budget_prof(
+    path: &Path,
+    budget: &DecodeBudget,
+    role: DecodeRole,
+    req_id: u64,
+) -> Result<DecodedImage, String> {
+    decode_image_file_with_budget_report_prof(path, budget, role, req_id).map(|(img, _)| img)
+}
+
+#[allow(dead_code)]
 pub fn decode_image_file_with_budget_report(
     path: &Path,
     budget: &DecodeBudget,
     role: DecodeRole,
+) -> Result<(DecodedImage, DecodeMemoryReport), String> {
+    decode_image_file_with_budget_report_prof(path, budget, role, 0)
+}
+
+pub fn decode_image_file_with_budget_report_prof(
+    path: &Path,
+    budget: &DecodeBudget,
+    role: DecodeRole,
+    req_id: u64,
 ) -> Result<(DecodedImage, DecodeMemoryReport), String> {
     let (file_size, modified_time) = read_file_basic_info(path);
     let file_name = path
@@ -170,7 +189,16 @@ pub fn decode_image_file_with_budget_report(
         .unwrap_or_default();
 
     if ext == "svg" {
+        crate::startup_prof::mark_req(req_id, "file_read_start");
         let img = decode_svg_file(path, file_name, file_size, modified_time, budget, role)?;
+        crate::startup_prof::mark_req_detail(
+            req_id,
+            "decode_exif_done",
+            format!(
+                "SVG {}x{}",
+                img.metadata.render_width, img.metadata.render_height
+            ),
+        );
         let retained = img.byte_size_estimate();
         return Ok((
             img,
@@ -183,7 +211,9 @@ pub fn decode_image_file_with_budget_report(
         ));
     }
 
+    crate::startup_prof::mark_req(req_id, "file_read_start");
     let raw_bytes = fs::read(path).map_err(|e| format!("无法读取文件: {e}"))?;
+    crate::startup_prof::mark_req_detail(req_id, "file_read_done", format!("{}B", raw_bytes.len()));
     let exif = read_exif_summary_from_bytes(&raw_bytes);
     let exif_orientation = exif.as_ref().and_then(|e| e.orientation).unwrap_or(1);
 
@@ -205,7 +235,19 @@ pub fn decode_image_file_with_budget_report(
             budget,
             role,
         ) {
-            Ok(decoded) => return Ok(decoded),
+            Ok(decoded) => {
+                crate::startup_prof::mark_req_detail(
+                    req_id,
+                    "decode_exif_done",
+                    format!(
+                        "GIF {}x{}x{}f",
+                        decoded.0.metadata.render_width,
+                        decoded.0.metadata.render_height,
+                        decoded.0.metadata.frame_count
+                    ),
+                );
+                return Ok(decoded);
+            }
             Err(err) => return Err(err),
         }
     }
@@ -222,7 +264,19 @@ pub fn decode_image_file_with_budget_report(
             budget,
             role,
         ) {
-            Ok(Some(decoded)) => return Ok(decoded),
+            Ok(Some(decoded)) => {
+                crate::startup_prof::mark_req_detail(
+                    req_id,
+                    "decode_exif_done",
+                    format!(
+                        "WebP {}x{}x{}f",
+                        decoded.0.metadata.render_width,
+                        decoded.0.metadata.render_height,
+                        decoded.0.metadata.frame_count
+                    ),
+                );
+                return Ok(decoded);
+            }
             Ok(None) => {}
             Err(err) => return Err(err),
         }
@@ -355,6 +409,11 @@ pub fn decode_image_file_with_budget_report(
     }
 
     let (render_w, render_h) = rgba.dimensions();
+    crate::startup_prof::mark_req_detail(
+        req_id,
+        "decode_exif_done",
+        format!("{format_name} {render_w}x{render_h} orient={exif_orientation}"),
+    );
     let retained_bytes = rgba.as_raw().len();
     let inflight_reserved_bytes = (raw_source_bytes
         .max((hw as u128) * (hh as u128) * 4)

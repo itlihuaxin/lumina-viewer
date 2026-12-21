@@ -105,7 +105,7 @@ use crate::image_engine::LoadedImage;
 use crate::image_engine::budget::{DecodeBudget, DecodeRole, InflightBudget};
 use crate::image_engine::decode::estimate_decoded_frame_bytes;
 use crate::image_engine::loader::{LoadKey, run_blocking_preload};
-use crate::ui::{LuminaApp, StartupPreload};
+use crate::ui::{LuminaApp, PreloadOutcome, StartupPreload};
 use crate::windows_integration::{IpcCommand, async_channel};
 
 struct CliArgs {
@@ -142,58 +142,92 @@ fn parse_cli_args() -> CliArgs {
     }
 }
 
-/// Starts decoding the initial image AND scanning its directory at T=0ms on background OS threads
-/// so they run completely in parallel with OpenGL / winit window initialization.
+/// Starts path resolution, first-image decode, and post-first-image directory scan completely off
+/// the main startup thread at T=0ms so neither slow disks nor large directories delay OpenGL/window init.
 fn start_parallel_preload(
-    initial_path: &Path,
-    config: &AppConfig,
+    initial_path: PathBuf,
+    config: AppConfig,
     inflight_budget: InflightBudget,
-) -> Option<StartupPreload> {
-    let resolved = fs::canonicalize(initial_path).unwrap_or_else(|_| initial_path.to_path_buf());
-    let normalized = strip_verbatim_prefix(&resolved);
-    if !normalized.is_file() {
-        return None;
-    }
+    req_id: u64,
+) -> StartupPreload {
+    let (outcome_tx, outcome_rx) = async_channel::<PreloadOutcome>();
+    let (nav_tx, nav_rx) = async_channel::<FolderNavigator>();
+    let raw_for_worker = initial_path.clone();
 
-    let key = LoadKey::from_path(normalized.clone());
-    let (decoded_tx, decoded_rx) = async_channel::<Result<LoadedImage, String>>();
-    let decode_path = normalized.clone();
     thread::Builder::new()
         .name("lumina-preload-decode".into())
         .spawn(move || {
-            let cfg = inflight_budget.config();
-            let est = estimate_decoded_frame_bytes(&decode_path).min(cfg.max_single_image_bytes);
-            let res = run_blocking_preload(&inflight_budget, est, || {
-                LoadedImage::load_from_path_with_budget(&decode_path, &cfg, DecodeRole::Foreground)
-            });
-            startup_prof::mark("preload_decode_thread_done");
-            let _ = decoded_tx.send(res);
-        })
-        .ok();
+            startup_prof::mark_req(req_id, "path_check_start");
+            let resolved =
+                fs::canonicalize(&raw_for_worker).unwrap_or_else(|_| raw_for_worker.clone());
+            let normalized = strip_verbatim_prefix(&resolved);
+            let is_dir = normalized.is_dir();
+            let dir_for_sort = if is_dir {
+                normalized.clone()
+            } else {
+                normalized
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            };
+            let sort_opts = config.sort_for_directory(&dir_for_sort);
 
-    let dir_for_sort = normalized
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let sort_opts = config.sort_for_directory(&dir_for_sort);
-    let (nav_tx, nav_rx) = async_channel::<FolderNavigator>();
-    let nav_path = normalized.clone();
-    thread::Builder::new()
-        .name("lumina-preload-dir".into())
-        .spawn(move || {
+            if is_dir {
+                startup_prof::mark_req(req_id, "path_check_done");
+                startup_prof::mark_req(req_id, "dir_scan_start");
+                let mut nav = FolderNavigator::default();
+                let first_target = nav.open_path_with_sort(&normalized, sort_opts);
+                startup_prof::mark_req_detail(
+                    req_id,
+                    "dir_scan_done",
+                    format!("entries={}", nav.len()),
+                );
+                let _ = outcome_tx.send(PreloadOutcome::Directory { nav, first_target });
+                return;
+            }
+
+            let key = LoadKey::from_path(normalized.clone());
+            startup_prof::mark_req(req_id, "path_check_done");
+
+            // Decode the first image BEFORE kicking off directory enumeration so large directories
+            // or slow HDDs never contend with first-image I/O (and directory scan still completes
+            // well before OpenGL/window initialization finishes).
+            let cfg = inflight_budget.config();
+            let est = estimate_decoded_frame_bytes(&normalized).min(cfg.max_single_image_bytes);
+            let res = run_blocking_preload(&inflight_budget, est, || {
+                LoadedImage::load_from_path_with_budget_prof(
+                    &normalized,
+                    &cfg,
+                    DecodeRole::Foreground,
+                    req_id,
+                )
+            });
+            startup_prof::mark_req(req_id, "preload_decode_thread_done");
+            let _ = outcome_tx.send(PreloadOutcome::File {
+                path: normalized.clone(),
+                key,
+                result: res,
+            });
+
+            // Now enumerate folder order on the same worker (zero extra thread spawn overhead)
+            startup_prof::mark_req(req_id, "dir_scan_start");
             let mut nav = FolderNavigator::default();
-            let _ = nav.open_path_with_sort(&nav_path, sort_opts);
-            startup_prof::mark("preload_dir_thread_done");
+            let _ = nav.open_path_with_sort(&normalized, sort_opts);
+            startup_prof::mark_req_detail(
+                req_id,
+                "dir_scan_done",
+                format!("entries={}", nav.len()),
+            );
             let _ = nav_tx.send(nav);
         })
         .ok();
 
-    Some(StartupPreload {
-        path: normalized,
-        key,
-        decoded_rx,
+    StartupPreload {
+        req_id,
+        raw_path: initial_path,
+        outcome_rx,
         nav_rx,
-    })
+    }
 }
 
 fn load_embedded_window_icon() -> Option<egui::IconData> {
@@ -234,10 +268,15 @@ fn main() {
     // Shared in-flight decode budget passed to both T=0ms startup preload and LuminaApp
     let inflight_budget = InflightBudget::new(DecodeBudget::default());
 
-    // Kick off image decode & directory scan immediately at T=0ms before OpenGL/winit initializes!
-    let preload = initial_path
-        .as_deref()
-        .and_then(|p| start_parallel_preload(p, &config, inflight_budget.clone()));
+    // Kick off path check, image decode & post-decode directory scan at T=0ms off the main thread!
+    let startup_req_id = if initial_path.is_some() {
+        startup_prof::next_request_id()
+    } else {
+        0
+    };
+    let preload = initial_path.clone().map(|p| {
+        start_parallel_preload(p, config.clone(), inflight_budget.clone(), startup_req_id)
+    });
 
     let ipc_channel = if !cli.new_window {
         let (tx, rx) = async_channel::<IpcCommand>();
@@ -268,12 +307,12 @@ fn main() {
         ..Default::default()
     };
 
-    startup_prof::mark("before_eframe_run");
+    startup_prof::mark_req(startup_req_id, "before_eframe_run");
     if let Err(err) = eframe::run_native(
         "Lumina Image Viewer",
         native_options,
         Box::new(move |cc| {
-            startup_prof::mark("inside_eframe_creator");
+            startup_prof::mark_req(startup_req_id, "gl_window_ready");
             Ok(Box::new(LuminaApp::new(
                 cc,
                 initial_path,
@@ -286,4 +325,5 @@ fn main() {
     ) {
         eprintln!("无法启动 Lumina Image Viewer: {err}");
     }
+    startup_prof::flush();
 }

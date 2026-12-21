@@ -10,7 +10,7 @@ use std::sync::Arc;
 use image::RgbaImage;
 
 use crate::image_engine::budget::{DecodeBudget, DecodeRole};
-use crate::image_engine::decode::{apply_transform, decode_image_file_with_budget};
+use crate::image_engine::decode::{apply_transform, decode_image_file_with_budget_prof};
 use crate::image_engine::loader::LoadKey;
 use crate::model::session::RenderId;
 use crate::model::{ImageMetadata, TransformState};
@@ -87,7 +87,16 @@ impl LoadedImage {
         budget: &DecodeBudget,
         role: DecodeRole,
     ) -> Result<Self, String> {
-        let decoded = decode_image_file_with_budget(path, budget, role)?;
+        Self::load_from_path_with_budget_prof(path, budget, role, 0)
+    }
+
+    pub fn load_from_path_with_budget_prof(
+        path: &Path,
+        budget: &DecodeBudget,
+        role: DecodeRole,
+        req_id: u64,
+    ) -> Result<Self, String> {
+        let decoded = decode_image_file_with_budget_prof(path, budget, role, req_id)?;
         let estimated_bytes = decoded.byte_size_estimate();
         let metadata = decoded.metadata;
 

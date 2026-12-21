@@ -9,8 +9,9 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,15 +47,148 @@ use crate::ui::titlebar::{handle_borderless_window_resize, render_sort_menu, ren
 use crate::windows_integration::tray::TrayHandle;
 use crate::windows_integration::{self, AsyncReceiver, AsyncSender, IpcCommand};
 
-/// Carries T=0ms parallel pre-decode & directory scan channels spawned in `main()`.
+/// Result resolved off the main startup thread at T=0ms.
+pub enum PreloadOutcome {
+    File {
+        path: PathBuf,
+        key: LoadKey,
+        result: Result<LoadedImage, String>,
+    },
+    Directory {
+        nav: FolderNavigator,
+        first_target: Option<PathBuf>,
+    },
+}
+
+/// Carries T=0ms parallel pre-decode & post-decode directory scan channels spawned in `main()`.
 pub struct StartupPreload {
-    pub path: PathBuf,
-    pub key: LoadKey,
-    pub decoded_rx: AsyncReceiver<Result<LoadedImage, String>>,
+    pub req_id: u64,
+    pub raw_path: PathBuf,
+    pub outcome_rx: AsyncReceiver<PreloadOutcome>,
     pub nav_rx: AsyncReceiver<FolderNavigator>,
 }
 
+enum ProbeTask {
+    OpenPath {
+        open_gen: u64,
+        req_id: u64,
+        raw_path: PathBuf,
+        latest_open_gen: Arc<AtomicU64>,
+        tx: Sender<BgEvent>,
+        ctx: egui::Context,
+    },
+    SwitchPath {
+        generation: u64,
+        req_id: u64,
+        path: PathBuf,
+        latest_load_gen: Arc<AtomicU64>,
+        tx: Sender<BgEvent>,
+        ctx: egui::Context,
+    },
+}
+
+/// Spawns a bounded 2-thread persistent path/version probe pool so neither `open_path` nor
+/// `load_image` ever performs synchronous `fs::canonicalize` / `fs::metadata` on the UI thread,
+/// while skipping superseded requests before touching disk.
+fn spawn_probe_pool() -> Sender<ProbeTask> {
+    let (tx, rx) = mpsc::channel::<ProbeTask>();
+    let shared_rx = Arc::new(Mutex::new(rx));
+    for idx in 0..2 {
+        let rx_clone = shared_rx.clone();
+        let _ = thread::Builder::new()
+            .name(format!("lumina-probe-{idx}"))
+            .spawn(move || {
+                loop {
+                    let task = {
+                        let Ok(guard) = rx_clone.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    let Ok(task) = task else {
+                        break;
+                    };
+                    match task {
+                        ProbeTask::OpenPath {
+                            open_gen,
+                            req_id,
+                            raw_path,
+                            latest_open_gen,
+                            tx,
+                            ctx,
+                        } => {
+                            if latest_open_gen.load(AtomicOrdering::Acquire) != open_gen {
+                                continue;
+                            }
+                            crate::startup_prof::mark_req(req_id, "path_check_start");
+                            let resolved =
+                                fs::canonicalize(&raw_path).unwrap_or_else(|_| raw_path.clone());
+                            let normalized = strip_verbatim_prefix(&resolved);
+                            let is_dir = normalized.is_dir();
+                            let key = if is_dir {
+                                None
+                            } else {
+                                Some(LoadKey::from_path(normalized.clone()))
+                            };
+                            crate::startup_prof::mark_req(req_id, "path_check_done");
+                            if latest_open_gen.load(AtomicOrdering::Acquire) != open_gen {
+                                continue;
+                            }
+                            let _ = tx.send(BgEvent::OpenPathProbed {
+                                open_gen,
+                                req_id,
+                                normalized,
+                                is_dir,
+                                key,
+                            });
+                            ctx.request_repaint();
+                        }
+                        ProbeTask::SwitchPath {
+                            generation,
+                            req_id,
+                            path,
+                            latest_load_gen,
+                            tx,
+                            ctx,
+                        } => {
+                            if latest_load_gen.load(AtomicOrdering::Acquire) != generation {
+                                continue;
+                            }
+                            crate::startup_prof::mark_req(req_id, "path_check_start");
+                            let key = LoadKey::from_path(path.clone());
+                            crate::startup_prof::mark_req(req_id, "path_check_done");
+                            if latest_load_gen.load(AtomicOrdering::Acquire) != generation {
+                                continue;
+                            }
+                            let _ = tx.send(BgEvent::SwitchPathProbed {
+                                generation,
+                                req_id,
+                                path,
+                                key,
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+    }
+    tx
+}
+
 enum BgEvent {
+    OpenPathProbed {
+        open_gen: u64,
+        req_id: u64,
+        normalized: PathBuf,
+        is_dir: bool,
+        key: Option<LoadKey>,
+    },
+    SwitchPathProbed {
+        generation: u64,
+        req_id: u64,
+        path: PathBuf,
+        key: LoadKey,
+    },
     DirScanDone {
         scan_gen: u64,
         nav: FolderNavigator,
@@ -88,9 +222,11 @@ enum BgEvent {
 enum ActiveLoadWait {
     Preload {
         generation: u64,
-        path: PathBuf,
-        key: LoadKey,
-        rx: AsyncReceiver<Result<LoadedImage, String>>,
+        req_id: u64,
+        rx: AsyncReceiver<PreloadOutcome>,
+    },
+    Probing {
+        generation: u64,
     },
     SharedJob {
         generation: u64,
@@ -195,8 +331,15 @@ pub struct LuminaApp {
 
     bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
+    probe_tx: Sender<ProbeTask>,
+    open_gen: u64,
+    latest_open_gen: Arc<AtomicU64>,
+    latest_load_gen: Arc<AtomicU64>,
     active_load: Option<ActiveLoadWait>,
     preload_nav_rx: Option<(u64, AsyncReceiver<FolderNavigator>)>,
+    active_req_id: u64,
+    active_req_drawn: bool,
+    pending_prof_flush: bool,
 
     pub session: DisplaySession,
     pub show_loading_badge: bool,
@@ -257,6 +400,7 @@ impl LuminaApp {
         };
 
         let (bg_tx, bg_rx) = mpsc::channel();
+        let probe_tx = spawn_probe_pool();
         let now = Instant::now();
 
         let mut app = Self {
@@ -291,8 +435,15 @@ impl LuminaApp {
             tray_handle,
             bg_tx,
             bg_rx,
+            probe_tx,
+            open_gen: 0,
+            latest_open_gen: Arc::new(AtomicU64::new(0)),
+            latest_load_gen: Arc::new(AtomicU64::new(0)),
             active_load: None,
             preload_nav_rx: None,
+            active_req_id: 0,
+            active_req_drawn: false,
+            pending_prof_flush: false,
             session: DisplaySession::default(),
             show_loading_badge: false,
             load_started_at: None,
@@ -314,50 +465,101 @@ impl LuminaApp {
             app.open_path(&path, &cc.egui_ctx);
         }
 
-        crate::startup_prof::mark("after_lumina_app_new");
+        crate::startup_prof::mark_req(app.active_req_id, "after_lumina_app_new");
         app
     }
 
+    fn apply_preload_outcome(
+        &mut self,
+        generation: u64,
+        req_id: u64,
+        outcome: PreloadOutcome,
+        ctx: &egui::Context,
+    ) {
+        match outcome {
+            PreloadOutcome::File { path, key, result } => {
+                if self.session.load_generation != generation {
+                    return;
+                }
+                let parent_dir = path.parent().map(Path::to_path_buf);
+                if self.navigator.directory.is_none() {
+                    self.navigator = FolderNavigator {
+                        directory: parent_dir.clone(),
+                        entries: vec![path.clone()],
+                        current_index: Some(0),
+                        sort_options: parent_dir
+                            .as_deref()
+                            .map(|d| self.config.sort_for_directory(d))
+                            .unwrap_or_default(),
+                        synced_from_explorer: false,
+                    };
+                    let _ = self.loader.set_directory(parent_dir.as_deref());
+                }
+                self.session.requested_path = Some(path.clone());
+                self.active_req_id = req_id;
+                self.active_req_drawn = false;
+                self.finish_foreground_decode_result(generation, path, key, result, ctx);
+            }
+            PreloadOutcome::Directory { nav, first_target } => {
+                if self.session.load_generation != generation {
+                    return;
+                }
+                if let Some(target) = first_target {
+                    self.navigator = nav;
+                    if self
+                        .loader
+                        .set_directory(self.navigator.directory.as_deref())
+                    {
+                        self.inflight_prefetch_paths.clear();
+                    }
+                    self.load_image_with_req(target, req_id, ctx);
+                } else {
+                    self.clear_active_view();
+                    self.blank_for_standby = false;
+                    self.session.load_error = Some(format!(
+                        "未在 {} 中找到可支持的图片文件",
+                        nav.directory
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    ));
+                    ctx.send_viewport_cmd(ViewportCommand::Title(
+                        "Lumina Image Viewer".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
     fn attach_startup_preload(&mut self, preload: StartupPreload, ctx: &egui::Context) {
-        let path = preload.path;
-        let key = preload.key;
-        let parent_dir = path.parent().map(Path::to_path_buf);
+        let req_id = preload.req_id;
+        self.active_req_id = req_id;
+        self.active_req_drawn = false;
 
-        self.navigator = FolderNavigator {
-            directory: parent_dir.clone(),
-            entries: vec![path.clone()],
-            current_index: Some(0),
-            sort_options: parent_dir
-                .as_deref()
-                .map(|d| self.config.sort_for_directory(d))
-                .unwrap_or_default(),
-            synced_from_explorer: false,
-        };
-        let _ = self.loader.set_directory(parent_dir.as_deref());
-
-        let generation = self.session.begin_load(path.clone());
+        let generation = self.session.begin_load(preload.raw_path.clone());
+        self.latest_load_gen
+            .store(generation, AtomicOrdering::Release);
         self.load_started_at = Some(Instant::now());
 
-        if let Some(decode_result) = preload.decoded_rx.try_recv() {
-            crate::startup_prof::mark("preload_decode_ready_frame1");
-            self.finish_foreground_decode_result(generation, path, key, decode_result, ctx);
+        if let Some(outcome) = preload.outcome_rx.try_recv() {
+            crate::startup_prof::mark_req(req_id, "preload_decode_ready_frame1");
+            self.apply_preload_outcome(generation, req_id, outcome, ctx);
         } else {
             let ctx_wake = ctx.clone();
             preload
-                .decoded_rx
+                .outcome_rx
                 .set_on_send(Arc::new(move || ctx_wake.request_repaint()));
             self.active_load = Some(ActiveLoadWait::Preload {
                 generation,
-                path,
-                key,
-                rx: preload.decoded_rx,
+                req_id,
+                rx: preload.outcome_rx,
             });
         }
 
         self.dir_scan_generation = self.dir_scan_generation.wrapping_add(1);
         let scan_gen = self.dir_scan_generation;
         if let Some(nav) = preload.nav_rx.try_recv() {
-            crate::startup_prof::mark("preload_dir_ready_frame1");
+            crate::startup_prof::mark_req(req_id, "preload_dir_ready_frame1");
             self.apply_async_navigator(nav, scan_gen, ctx);
         } else {
             let ctx_wake = ctx.clone();
@@ -365,6 +567,16 @@ impl LuminaApp {
                 .nav_rx
                 .set_on_send(Arc::new(move || ctx_wake.request_repaint()));
             self.preload_nav_rx = Some((scan_gen, preload.nav_rx));
+        }
+    }
+
+    pub fn mark_active_draw_submitted(&mut self) {
+        if !self.active_req_drawn {
+            self.active_req_drawn = true;
+            crate::startup_prof::mark_req(self.active_req_id, "draw_submitted");
+            if crate::startup_prof::is_enabled() {
+                self.pending_prof_flush = true;
+            }
         }
     }
 
@@ -459,6 +671,9 @@ impl LuminaApp {
         let key = (render.id, frame_idx);
 
         if let Some(handle) = self.gpu_textures.get(&key) {
+            if !self.active_req_drawn {
+                crate::startup_prof::mark_req(self.active_req_id, "tex_cache_hit");
+            }
             return Some((render.id, handle.id(), has_alpha, eff_w, eff_h));
         }
 
@@ -471,6 +686,11 @@ impl LuminaApp {
             return None;
         }
 
+        crate::startup_prof::mark_req_detail(
+            self.active_req_id,
+            "tex_prepare_start",
+            format!("{fw}x{fh} f={frame_idx}"),
+        );
         let Some(color_img) = render.to_color_image(frame_idx) else {
             self.session
                 .mark_paint_failed(render.id, "无法构建 GPU 纹理图像数据".to_string());
@@ -488,6 +708,11 @@ impl LuminaApp {
             tex_opts,
         );
         let tex_id = handle.id();
+        crate::startup_prof::mark_req_detail(
+            self.active_req_id,
+            "tex_upload_done",
+            format!("{}B", handle.byte_size()),
+        );
         self.gpu_textures.insert(key, handle);
         Some((render.id, tex_id, has_alpha, eff_w, eff_h))
     }
@@ -574,15 +799,19 @@ impl LuminaApp {
     }
 
     fn finish_reveal_uncloak_and_focus(&mut self, ctx: &egui::Context) {
+        let req_id = self.active_req_id;
         if let Some(hwnd) = self.hwnd {
-            crate::startup_prof::mark("before_dwm_flush");
+            crate::startup_prof::mark_req(req_id, "before_dwm_flush");
             windows_integration::dwm_flush();
-            crate::startup_prof::mark("after_dwm_flush_before_uncloak");
+            crate::startup_prof::mark_req(req_id, "after_dwm_flush_before_uncloak");
             windows_integration::set_window_cloaked(hwnd, false);
+            crate::startup_prof::mark_req(req_id, "window_uncloaked");
             windows_integration::activate_window_hwnd(hwnd);
         }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
-        crate::startup_prof::mark("warm_window_shown");
+        crate::startup_prof::mark_req(req_id, "warm_window_shown");
+        crate::startup_prof::flush_async();
+        self.pending_prof_flush = false;
         self.standby = StandbyPhase::Visible;
     }
 
@@ -614,7 +843,10 @@ impl LuminaApp {
 
         match cmd {
             IpcCommand::Open(path) => {
-                crate::startup_prof::mark("ipc_open_received");
+                let req_id = crate::startup_prof::next_request_id();
+                self.active_req_id = req_id;
+                self.active_req_drawn = false;
+                crate::startup_prof::mark_req(req_id, "ipc_open_received");
                 let was_hidden = matches!(
                     self.standby,
                     StandbyPhase::Hidden
@@ -642,7 +874,7 @@ impl LuminaApp {
                         windows_integration::activate_window_hwnd(hwnd);
                     }
                 }
-                self.open_path(&path, ctx);
+                self.open_path_with_req(&path, req_id, ctx);
                 if matches!(self.standby, StandbyPhase::WakingDecodeWait { .. }) {
                     ctx.request_repaint_after(Duration::from_millis(180));
                 }
@@ -682,20 +914,21 @@ impl LuminaApp {
         match wait {
             ActiveLoadWait::Preload {
                 generation,
-                path,
-                key,
+                req_id,
                 rx,
             } => {
-                if let Some(res) = rx.try_recv() {
-                    self.finish_foreground_decode_result(generation, path, key, res, ctx);
+                if let Some(outcome) = rx.try_recv() {
+                    self.apply_preload_outcome(generation, req_id, outcome, ctx);
                 } else {
                     self.active_load = Some(ActiveLoadWait::Preload {
                         generation,
-                        path,
-                        key,
+                        req_id,
                         rx,
                     });
                 }
+            }
+            ActiveLoadWait::Probing { generation } => {
+                self.active_load = Some(ActiveLoadWait::Probing { generation });
             }
             ActiveLoadWait::SharedJob {
                 generation,
@@ -760,6 +993,29 @@ impl LuminaApp {
     fn drain_bg_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.bg_rx.try_recv() {
             match ev {
+                BgEvent::OpenPathProbed {
+                    open_gen,
+                    req_id,
+                    normalized,
+                    is_dir,
+                    key,
+                } => {
+                    if open_gen != self.open_gen {
+                        continue;
+                    }
+                    self.finish_open_path_probed(normalized, is_dir, key, req_id, ctx);
+                }
+                BgEvent::SwitchPathProbed {
+                    generation,
+                    req_id,
+                    path,
+                    key,
+                } => {
+                    if generation != self.session.load_generation {
+                        continue;
+                    }
+                    self.continue_load_with_probed_key(generation, req_id, path, key, ctx);
+                }
                 BgEvent::DirScanDone {
                     scan_gen,
                     nav,
@@ -931,10 +1187,36 @@ impl LuminaApp {
     // ---- File Opening & Directory Scanning ----
 
     pub fn open_path(&mut self, path: &Path, ctx: &egui::Context) {
-        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let normalized = strip_verbatim_prefix(&resolved);
+        let req_id = crate::startup_prof::next_request_id();
+        self.active_req_id = req_id;
+        self.active_req_drawn = false;
+        self.open_path_with_req(path, req_id, ctx);
+    }
 
-        let dir_for_sort = if normalized.is_dir() {
+    fn open_path_with_req(&mut self, path: &Path, req_id: u64, ctx: &egui::Context) {
+        self.open_gen = self.open_gen.wrapping_add(1);
+        let open_gen = self.open_gen;
+        self.latest_open_gen
+            .store(open_gen, AtomicOrdering::Release);
+        let _ = self.probe_tx.send(ProbeTask::OpenPath {
+            open_gen,
+            req_id,
+            raw_path: path.to_path_buf(),
+            latest_open_gen: self.latest_open_gen.clone(),
+            tx: self.bg_tx.clone(),
+            ctx: ctx.clone(),
+        });
+    }
+
+    fn finish_open_path_probed(
+        &mut self,
+        normalized: PathBuf,
+        is_dir: bool,
+        key: Option<LoadKey>,
+        req_id: u64,
+        ctx: &egui::Context,
+    ) {
+        let dir_for_sort = if is_dir {
             normalized.clone()
         } else {
             normalized
@@ -944,7 +1226,7 @@ impl LuminaApp {
         };
         let sort_opts = self.config.sort_for_directory(&dir_for_sort);
 
-        if normalized.is_file() {
+        if !is_dir {
             let same_dir = self
                 .navigator
                 .directory
@@ -976,7 +1258,24 @@ impl LuminaApp {
                 }
             }
 
-            self.load_image(normalized.clone(), ctx);
+            if let Some(probed_key) = key {
+                let generation = self.session.begin_load(normalized.clone());
+                self.latest_load_gen
+                    .store(generation, AtomicOrdering::Release);
+                self.show_loading_badge = false;
+                self.load_started_at = Some(Instant::now());
+                self.active_req_id = req_id;
+                self.active_req_drawn = false;
+                self.continue_load_with_probed_key(
+                    generation,
+                    req_id,
+                    normalized.clone(),
+                    probed_key,
+                    ctx,
+                );
+            } else {
+                self.load_image_with_req(normalized.clone(), req_id, ctx);
+            }
 
             self.dir_scan_generation = self.dir_scan_generation.wrapping_add(1);
             let scan_gen = self.dir_scan_generation;
@@ -985,8 +1284,14 @@ impl LuminaApp {
             thread::Builder::new()
                 .name("lumina-dir-scan".into())
                 .spawn(move || {
+                    crate::startup_prof::mark_req(req_id, "dir_scan_start");
                     let mut nav = FolderNavigator::default();
                     let _ = nav.open_path_with_sort(&normalized, sort_opts);
+                    crate::startup_prof::mark_req_detail(
+                        req_id,
+                        "dir_scan_done",
+                        format!("entries={}", nav.len()),
+                    );
                     let _ = tx.send(BgEvent::DirScanDone {
                         scan_gen,
                         nav,
@@ -1007,8 +1312,14 @@ impl LuminaApp {
         thread::Builder::new()
             .name("lumina-dir-open".into())
             .spawn(move || {
+                crate::startup_prof::mark_req(req_id, "dir_scan_start");
                 let mut nav = FolderNavigator::default();
                 let first_target = nav.open_path_with_sort(&normalized, sort_opts);
+                crate::startup_prof::mark_req_detail(
+                    req_id,
+                    "dir_scan_done",
+                    format!("entries={}", nav.len()),
+                );
                 let _ = tx.send(BgEvent::DirScanDone {
                     scan_gen,
                     nav,
@@ -1021,16 +1332,55 @@ impl LuminaApp {
     }
 
     fn load_image(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let req_id = crate::startup_prof::next_request_id();
+        crate::startup_prof::mark_req(req_id, "switch_input");
+        self.load_image_with_req(path, req_id, ctx);
+    }
+
+    fn load_image_with_req(&mut self, path: PathBuf, req_id: u64, ctx: &egui::Context) {
         let generation = self.session.begin_load(path.clone());
+        self.latest_load_gen
+            .store(generation, AtomicOrdering::Release);
+        self.active_req_id = req_id;
+        self.active_req_drawn = false;
         // Preserve previous image's viewport, applied transform, and GPU texture while loading
         // so switching never jolts the previous image (R2-01 + anti-flicker).
         self.show_loading_badge = false;
         self.load_started_at = Some(Instant::now());
 
-        let key = LoadKey::from_path(path.clone());
+        // Request delayed repaint at 120ms to reveal subtle loading badge only if slow
+        if self.active_image.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(125));
+        }
 
-        // Fast path: version-validated cache hit (0ms instant switch!)
+        // Offload `FileVersion::from_path` (`fs::metadata`) onto the bounded 2-thread probe pool
+        // so slow/network paths never block the UI thread while strictly preserving version checks.
+        self.active_load = Some(ActiveLoadWait::Probing { generation });
+        let _ = self.probe_tx.send(ProbeTask::SwitchPath {
+            generation,
+            req_id,
+            path,
+            latest_load_gen: self.latest_load_gen.clone(),
+            tx: self.bg_tx.clone(),
+            ctx: ctx.clone(),
+        });
+    }
+
+    fn continue_load_with_probed_key(
+        &mut self,
+        generation: u64,
+        req_id: u64,
+        path: PathBuf,
+        key: LoadKey,
+        ctx: &egui::Context,
+    ) {
+        if generation != self.session.load_generation {
+            return;
+        }
+
+        // Fast path: version-validated cache hit (instant switch!)
         if let Some(cached) = self.cache.get_key(&key) {
+            crate::startup_prof::mark_req(req_id, "cache_hit");
             self.active_load = None;
             if self
                 .session
@@ -1040,11 +1390,6 @@ impl LuminaApp {
                 self.schedule_prefetch(ctx);
             }
             return;
-        }
-
-        // Request delayed repaint at 120ms to reveal subtle loading badge only if slow
-        if self.active_image.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(125));
         }
 
         let budget_tracker = self.inflight_budget.clone();
@@ -1069,10 +1414,11 @@ impl LuminaApp {
                         let est = estimate_decoded_frame_bytes(&target_path)
                             .min(cfg.max_single_image_bytes);
                         block_on_simple(run_foreground_job(bg_budget, est, completer, move || {
-                            LoadedImage::load_from_path_with_budget(
+                            LoadedImage::load_from_path_with_budget_prof(
                                 &target_path,
                                 &cfg,
                                 DecodeRole::Foreground,
+                                req_id,
                             )
                         }));
                         ctx_wake.request_repaint();
@@ -1201,7 +1547,7 @@ impl LuminaApp {
     fn apply_loaded_image(&mut self, loaded: LoadedImage, ctx: &egui::Context) {
         let title = format!("{} — Lumina", loaded.metadata.file_name);
         ctx.send_viewport_cmd(ViewportCommand::Title(title));
-        crate::startup_prof::mark("apply_loaded_image_done");
+        crate::startup_prof::mark_req(self.active_req_id, "apply_loaded_image_done");
 
         // Atomically reset per-image state at the exact frame the new image swaps in.
         self.load_started_at = None;
@@ -1908,14 +2254,18 @@ impl eframe::App for LuminaApp {
                 started,
             } => {
                 if painted_once && self.rendered_revision >= target_rev {
-                    crate::startup_prof::mark("uncloak_after_painted");
+                    crate::startup_prof::mark_req(self.active_req_id, "uncloak_after_painted");
                     self.finish_reveal_uncloak_and_focus(ctx);
                 } else if started.elapsed() >= Duration::from_millis(150) {
-                    crate::startup_prof::mark("uncloak_timeout_150ms");
+                    crate::startup_prof::mark_req(self.active_req_id, "uncloak_timeout_150ms");
                     self.finish_reveal_uncloak_and_focus(ctx);
                 } else {
                     ctx.request_repaint();
                 }
+            }
+            StandbyPhase::Visible if self.pending_prof_flush => {
+                self.pending_prof_flush = false;
+                crate::startup_prof::flush_async();
             }
             _ => {}
         }
@@ -1984,13 +2334,18 @@ impl eframe::App for LuminaApp {
                 painted_once: false,
                 started,
             } if self.rendered_revision >= target_rev => {
-                crate::startup_prof::mark("ui_painted_cloaked_rev");
+                crate::startup_prof::mark_req(self.active_req_id, "ui_painted_cloaked_rev");
                 self.standby = StandbyPhase::WakingPaintCloaked {
                     target_rev,
                     painted_once: true,
                     started,
                 };
                 ctx.request_repaint();
+            }
+            StandbyPhase::Visible if self.pending_prof_flush => {
+                // Flush asynchronously right after this frame has been submitted
+                self.pending_prof_flush = false;
+                crate::startup_prof::flush_async();
             }
             _ => {}
         }
@@ -2000,5 +2355,6 @@ impl eframe::App for LuminaApp {
         self.tray_handle = None;
         self.gpu_textures.clear();
         self.save_window_size_if_valid();
+        crate::startup_prof::flush();
     }
 }
