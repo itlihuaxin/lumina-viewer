@@ -1263,6 +1263,7 @@ mod tests {
             pan_x: -75.0,
             pan_y: 40.0,
             fit_mode: FitMode::FreeZoom,
+            ..ViewportState::default()
         };
         let orig_pan = (vp.pan_x, vp.pan_y);
         for _ in 0..4 {

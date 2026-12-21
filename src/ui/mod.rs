@@ -560,6 +560,7 @@ pub struct LuminaApp {
 
     pub is_dragging: bool,
     canvas_rect: Rect,
+    pixels_per_point: f32,
 
     pub chrome_visible: bool,
     pub chrome_hovered: bool,
@@ -677,6 +678,7 @@ impl LuminaApp {
             toast_expires_at: None,
             is_dragging: false,
             canvas_rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(init_size.0, init_size.1)),
+            pixels_per_point: cc.egui_ctx.pixels_per_point().max(0.5),
             chrome_visible: true,
             chrome_hovered: false,
             last_chrome_activity: now,
@@ -861,21 +863,25 @@ impl LuminaApp {
             .actionable_displayed_path(self.navigator.current().map(PathBuf::as_path))
     }
 
-    pub fn update_canvas_rect(&mut self, rect: Rect) {
-        if (rect.width() - self.canvas_rect.width()).abs() > 0.5
-            || (rect.height() - self.canvas_rect.height()).abs() > 0.5
+    pub fn update_canvas_rect_and_dpi(&mut self, rect: Rect, pixels_per_point: f32) {
+        let ppp = pixels_per_point.max(0.5);
+        let size_changed = (rect.width() - self.canvas_rect.width()).abs() > 0.5
+            || (rect.height() - self.canvas_rect.height()).abs() > 0.5;
+        let dpi_changed = (ppp - self.pixels_per_point).abs() > 0.001;
+        self.canvas_rect = rect;
+        self.pixels_per_point = ppp;
+        if (size_changed || dpi_changed)
+            && matches!(
+                self.viewport.fit_mode,
+                FitMode::FitToWindow | FitMode::FitWidth
+            )
         {
-            self.canvas_rect = rect;
-            if self.viewport.fit_mode == FitMode::FitToWindow {
-                if let Some(active) = self.active_image.as_ref() {
-                    let (ew, eh) = self
-                        .applied_transform()
-                        .effective_dimensions(active.metadata.width, active.metadata.height);
-                    self.sync_fit_for_dimensions(ew, eh);
-                }
+            if let Some(active) = self.active_image.as_ref() {
+                let (ew, eh) = self
+                    .applied_transform()
+                    .effective_dimensions(active.metadata.width, active.metadata.height);
+                self.sync_fit_for_dimensions(ew, eh);
             }
-        } else {
-            self.canvas_rect = rect;
         }
     }
 
@@ -889,7 +895,23 @@ impl LuminaApp {
     fn sync_fit_for_dimensions(&mut self, img_w: u32, img_h: u32) {
         if self.canvas_rect.width() > 10.0 && self.canvas_rect.height() > 10.0 {
             let (vw, vh) = self.effective_canvas_size();
-            self.viewport.set_fit(img_w as f32, img_h as f32, vw, vh);
+            if self.viewport.fit_mode == FitMode::FitWidth {
+                self.viewport.sync_fit_if_needed_dpi(
+                    img_w as f32,
+                    img_h as f32,
+                    vw,
+                    vh,
+                    self.pixels_per_point,
+                );
+            } else {
+                self.viewport.set_fit_dpi(
+                    img_w as f32,
+                    img_h as f32,
+                    vw,
+                    vh,
+                    self.pixels_per_point,
+                );
+            }
         } else {
             self.viewport.fit_mode = FitMode::FitToWindow;
             self.viewport.pan_x = 0.0;
@@ -1958,6 +1980,7 @@ impl LuminaApp {
     }
 
     pub fn fit_to_window(&mut self) {
+        self.viewport.fit_mode = FitMode::FitToWindow;
         if let Some(active) = self.active_image.as_ref() {
             let (ew, eh) = self
                 .applied_transform()
@@ -1965,6 +1988,34 @@ impl LuminaApp {
             self.sync_fit_for_dimensions(ew, eh);
         }
         self.bump_chrome_activity();
+    }
+
+    pub fn fit_to_width(&mut self) {
+        if let Some(active) = self.active_image.as_ref() {
+            let (ew, eh) = self
+                .applied_transform()
+                .effective_dimensions(active.metadata.width, active.metadata.height);
+            let (vw, vh) = self.effective_canvas_size();
+            self.viewport
+                .set_fit_width_dpi(ew as f32, eh as f32, vw, vh, self.pixels_per_point);
+        }
+        self.bump_chrome_activity();
+    }
+
+    pub fn scroll_fit_width(&mut self, delta_y_logical: f32) {
+        if let Some(active) = self.active_image.as_ref() {
+            let (_, eh) = self
+                .applied_transform()
+                .effective_dimensions(active.metadata.width, active.metadata.height);
+            let (_, vh) = self.effective_canvas_size();
+            self.viewport.scroll_vertical_fit_width(
+                delta_y_logical * 1.4,
+                eh as f32,
+                vh,
+                self.pixels_per_point,
+            );
+            self.bump_chrome_activity();
+        }
     }
 
     pub fn set_actual_size(&mut self) {
@@ -2033,9 +2084,23 @@ impl LuminaApp {
         let paint_key = self.current_paint_frame_key(base_id);
         self.session.set_active_frame_state(paint_key);
 
-        if self.viewport.fit_mode == FitMode::FitToWindow {
+        if matches!(
+            self.viewport.fit_mode,
+            FitMode::FitToWindow | FitMode::FitWidth
+        ) {
             let (ew, eh) = new_transform.effective_dimensions(w, h);
-            self.sync_fit_for_dimensions(ew, eh);
+            if self.viewport.fit_mode == FitMode::FitWidth {
+                let (vw, vh) = self.effective_canvas_size();
+                self.viewport.set_fit_width_dpi(
+                    ew as f32,
+                    eh as f32,
+                    vw,
+                    vh,
+                    self.pixels_per_point,
+                );
+            } else {
+                self.sync_fit_for_dimensions(ew, eh);
+            }
         } else {
             self.viewport
                 .adjust_pan_for_transform_change(old_transform, new_transform);
@@ -2387,6 +2452,7 @@ impl LuminaApp {
                         (false, _, Key::Plus | Key::Equals) => self.zoom_step(true),
                         (false, _, Key::Minus) => self.zoom_step(false),
                         (false, false, Key::Num0 | Key::F) => self.fit_to_window(),
+                        (false, false, Key::W) if !repeat => self.fit_to_width(),
                         (false, false, Key::Num1) => self.set_actual_size(),
 
                         (false, false, Key::R) => self.rotate_cw(ctx),

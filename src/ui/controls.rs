@@ -110,9 +110,14 @@ pub fn render_bottom_dock(app: &mut LuminaApp, ctx: &egui::Context, palette: &Vi
     };
     let is_animated = active.metadata.is_animated;
     let is_playing = app.animation_playing;
-    let zoom_label = format!("{}%", app.viewport.zoom_percent());
+    let zoom_label = app.viewport.zoom_percent_label();
     let is_fit = app.viewport.fit_mode == FitMode::FitToWindow;
+    let is_fit_width = app.viewport.fit_mode == FitMode::FitWidth;
     let is_actual = app.viewport.fit_mode == FitMode::ActualSize;
+    let (eff_w, eff_h) = app
+        .applied_transform()
+        .effective_dimensions(active.metadata.width, active.metadata.height);
+    let is_long_image = crate::model::ViewportState::is_long_vertical_image(eff_w, eff_h);
     let can_nav = app.navigator.len() > 1;
     let checker_on = app.show_checkerboard;
     let file_actions_enabled = app.actionable_displayed_path().is_some();
@@ -173,7 +178,29 @@ pub fn render_bottom_dock(app: &mut LuminaApp, ctx: &egui::Context, palette: &Vi
                     {
                         app.fit_to_window();
                     }
-                    if dock_text_btn(ui, "1:1", is_actual, true, "原始尺寸 (1)", palette).clicked()
+                    if is_long_image || is_fit_width {
+                        if dock_text_btn(
+                            ui,
+                            "适宽",
+                            is_fit_width,
+                            true,
+                            "长图适应宽度并滚轮上下滚动 (W)",
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            app.fit_to_width();
+                        }
+                    }
+                    if dock_text_btn(
+                        ui,
+                        "1:1",
+                        is_actual,
+                        true,
+                        "原始物理像素尺寸 100% (1)",
+                        palette,
+                    )
+                    .clicked()
                     {
                         app.set_actual_size();
                     }

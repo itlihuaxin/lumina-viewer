@@ -19,7 +19,7 @@ pub fn render_info_panel(app: &mut LuminaApp, ctx: &egui::Context, palette: &Vie
         .applied_transform()
         .effective_dimensions(meta.width, meta.height);
     let rotation_deg = app.desired_transform().rotation.degrees();
-    let zoom_pct = app.viewport.zoom_percent();
+    let zoom_label = app.viewport.zoom_percent_label();
     let file_actions_enabled = app.actionable_displayed_path().is_some();
 
     let screen = ctx.content_rect();
@@ -96,7 +96,7 @@ pub fn render_info_panel(app: &mut LuminaApp, ctx: &egui::Context, palette: &Vie
                             );
                         }
                         info_row(ui, "文件大小", &meta.human_file_size(), palette);
-                        info_row(ui, "当前缩放", &format!("{zoom_pct}%"), palette);
+                        info_row(ui, "当前缩放", &zoom_label, palette);
                         if rotation_deg != 0 {
                             info_row(ui, "当前旋转", &format!("{rotation_deg}°"), palette);
                         }

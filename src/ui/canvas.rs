@@ -8,7 +8,8 @@ use crate::ui::theme::ViewerPalette;
 
 pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPalette) {
     let rect = ui.max_rect();
-    app.update_canvas_rect(rect);
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
+    app.update_canvas_rect_and_dpi(rect, ppp);
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, palette.canvas_bg);
@@ -63,18 +64,25 @@ pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPal
             egui::CursorIcon::Grab
         });
 
-        let (scroll_y, pinch_zoom, pointer_pos) = ui.input(|i| {
+        let (scroll_y, pinch_zoom, ctrl_held, pointer_pos) = ui.input(|i| {
             let sy = i.smooth_scroll_delta.y;
             let zoom_delta = i.zoom_delta();
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let pos = i.pointer.hover_pos();
-            (sy, zoom_delta, pos)
+            (sy, zoom_delta, ctrl, pos)
         });
 
         if (pinch_zoom - 1.0).abs() > 0.001 {
             app.zoom_around_screen_pos(pinch_zoom, pointer_pos.unwrap_or(rect.center()));
         } else if scroll_y.abs() > 0.01 {
-            let factor = (1.0 + scroll_y * 0.0016).clamp(0.75, 1.35);
-            app.zoom_around_screen_pos(factor, pointer_pos.unwrap_or(rect.center()));
+            if app.viewport.fit_mode == crate::model::FitMode::FitWidth && !ctrl_held {
+                // In long-screenshot FitWidth mode, plain mouse wheel scrolls vertically;
+                // Ctrl + wheel zooms around cursor cleanly (UX-01).
+                app.scroll_fit_width(scroll_y);
+            } else {
+                let factor = (1.0 + scroll_y * 0.0016).clamp(0.75, 1.35);
+                app.zoom_around_screen_pos(factor, pointer_pos.unwrap_or(rect.center()));
+            }
         }
 
         // Mouse side buttons (Back / Forward) switch previous / next image
@@ -108,19 +116,25 @@ pub fn render_canvas_layer(app: &mut LuminaApp, ui: &mut Ui, palette: &ViewerPal
     let view_h = rect.height().max(120.0);
 
     let mut vp = app.viewport;
-    vp.sync_fit_if_needed(img_w as f32, img_h as f32, effective_view_w, view_h);
-    if app.viewport.fit_mode == crate::model::FitMode::FitToWindow {
+    vp.sync_fit_if_needed_dpi(img_w as f32, img_h as f32, effective_view_w, view_h, ppp);
+    app.viewport.min_zoom = vp.min_zoom;
+    if matches!(
+        app.viewport.fit_mode,
+        crate::model::FitMode::FitToWindow | crate::model::FitMode::FitWidth
+    ) {
         app.viewport.zoom = vp.zoom;
         app.viewport.pan_x = vp.pan_x;
         app.viewport.pan_y = vp.pan_y;
     }
 
-    let draw_w = img_w as f32 * vp.zoom;
-    let draw_h = img_h as f32 * vp.zoom;
+    let (draw_w, draw_h) = vp.draw_size_logical(img_w as f32, img_h as f32, ppp);
     let center_x = rect.left() + effective_view_w * 0.5 + vp.pan_x;
     let center_y = rect.top() + view_h * 0.5 + vp.pan_y;
+    let (min_x, min_y) = crate::model::ViewportState::aligned_image_min_logical(
+        center_x, center_y, draw_w, draw_h, ppp,
+    );
 
-    let image_rect = Rect::from_center_size(pos2(center_x, center_y), vec2(draw_w, draw_h));
+    let image_rect = Rect::from_min_size(pos2(min_x, min_y), vec2(draw_w, draw_h));
     let visible = rect.intersect(image_rect);
 
     if visible.width() > 0.0 && visible.height() > 0.0 {
