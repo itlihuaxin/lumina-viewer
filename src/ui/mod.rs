@@ -23,7 +23,8 @@ use egui::{
 
 use crate::config::AppConfig;
 use crate::folder::{
-    FolderNavigator, SortDirection, SortField, SortOptions, paths_equal, strip_verbatim_prefix,
+    BrowseDirection, FolderNavigator, SortDirection, SortField, SortOptions, paths_equal,
+    strip_verbatim_prefix,
 };
 use crate::image_engine::budget::{
     AcquirePermitFuture, BudgetPermit, DecodeRole, InflightBudget, PendingUploadBudget,
@@ -31,7 +32,8 @@ use crate::image_engine::budget::{
 };
 use crate::image_engine::decode::estimate_decoded_frame_bytes;
 use crate::image_engine::loader::{
-    AcquireJob, LoadCoordinator, LoadKey, SharedJobHandle, block_on_simple, run_foreground_job,
+    AcquireJob, LatestSlot, LoadCoordinator, LoadKey, PrefetchCoordinatorHandle,
+    SharedJobCompleter, SharedJobHandle, block_on_simple, run_foreground_job,
     run_prefetched_probe_and_decode,
 };
 use crate::image_engine::{
@@ -176,6 +178,113 @@ fn spawn_probe_pool() -> Sender<ProbeTask> {
             });
     }
     tx
+}
+
+struct ForegroundDecodeTask {
+    generation: u64,
+    req_id: u64,
+    path: PathBuf,
+    completer: SharedJobCompleter<LoadedImage>,
+    budget: InflightBudget,
+    latest_load_gen: Arc<AtomicU64>,
+    ctx: egui::Context,
+}
+
+/// Spawns a bounded persistent foreground decode pool fed by a 1-slot latest-wins mailbox
+/// (`LatestSlot`) so rapid navigation starts the first image immediately, coalesces unstarted
+/// intermediate targets before header-probing or decoding, and caps actual decode concurrency.
+fn spawn_foreground_decode_pool(worker_count: usize) -> LatestSlot<ForegroundDecodeTask> {
+    let slot = LatestSlot::<ForegroundDecodeTask>::new();
+    for idx in 0..worker_count.max(1) {
+        let worker_slot = slot.clone();
+        let _ = thread::Builder::new()
+            .name(format!("lumina-decode-{idx}"))
+            .spawn(move || {
+                while let Some(task) = worker_slot.take_blocking() {
+                    if task.latest_load_gen.load(AtomicOrdering::Acquire) != task.generation
+                        || task.completer.is_abandoned()
+                    {
+                        drop(task.completer);
+                        continue;
+                    }
+                    let cfg = task.budget.config();
+                    let est =
+                        estimate_decoded_frame_bytes(&task.path).min(cfg.max_single_image_bytes);
+                    if task.latest_load_gen.load(AtomicOrdering::Acquire) != task.generation
+                        || task.completer.is_abandoned()
+                    {
+                        drop(task.completer);
+                        continue;
+                    }
+                    let path = task.path;
+                    let req_id = task.req_id;
+                    block_on_simple(run_foreground_job(
+                        task.budget,
+                        est,
+                        task.completer,
+                        move || {
+                            LoadedImage::load_from_path_with_budget_prof(
+                                &path,
+                                &cfg,
+                                DecodeRole::Foreground,
+                                req_id,
+                            )
+                        },
+                    ));
+                    task.ctx.request_repaint();
+                }
+            });
+    }
+    slot
+}
+
+struct PrefetchTask {
+    target: PathBuf,
+    epoch: u64,
+    coord_handle: PrefetchCoordinatorHandle<LoadedImage>,
+    budget: InflightBudget,
+    tx: Sender<BgEvent>,
+    ctx: egui::Context,
+}
+
+/// Spawns a bounded persistent prefetch pool (capped to `max_concurrent_prefetches`, default 1)
+/// fed by a latest-wins mailbox so rapid directory switches never exceed probe/decode concurrency.
+fn spawn_prefetch_pool(worker_count: usize) -> LatestSlot<PrefetchTask> {
+    let slot = LatestSlot::<PrefetchTask>::new();
+    for idx in 0..worker_count.max(1) {
+        let worker_slot = slot.clone();
+        let _ = thread::Builder::new()
+            .name(format!("lumina-prefetch-{idx}"))
+            .spawn(move || {
+                while let Some(task) = worker_slot.take_blocking() {
+                    let cfg = task.budget.config();
+                    let outcome = run_prefetched_probe_and_decode(
+                        &task.coord_handle,
+                        &task.budget,
+                        task.epoch,
+                        || {
+                            let key = LoadKey::from_path(task.target.clone());
+                            let est = estimate_decoded_frame_bytes(&key.path);
+                            (key, est)
+                        },
+                        |key| {
+                            LoadedImage::load_from_path_with_budget(
+                                &key.path,
+                                &cfg,
+                                DecodeRole::Prefetch,
+                            )
+                        },
+                    );
+                    let _ = task.tx.send(BgEvent::PrefetchDone {
+                        path: task.target,
+                        epoch: task.epoch,
+                        outcome,
+                    });
+                    task.ctx.request_repaint();
+                }
+            });
+    }
+    slot
 }
 
 const OFFLOAD_COLOR_PREP_THRESHOLD_BYTES: usize = 24 * 1024 * 1024;
@@ -390,10 +499,13 @@ pub struct LuminaApp {
     config: AppConfig,
 
     pub navigator: FolderNavigator,
+    browse_direction: BrowseDirection,
     cache: ImageCache,
     inflight_budget: InflightBudget,
     loader: LoadCoordinator<LoadedImage>,
     inflight_prefetch_paths: HashSet<PathBuf>,
+    decode_pool: LatestSlot<ForegroundDecodeTask>,
+    prefetch_pool: LatestSlot<PrefetchTask>,
 
     pub active_image: Option<LoadedImage>,
     pub active_render: Option<Arc<RenderFrames>>,
@@ -502,15 +614,20 @@ impl LuminaApp {
         let probe_tx = spawn_probe_pool();
         let upload_prep_tx = spawn_upload_prep_worker();
         let budget_cfg = inflight_budget.config();
+        let decode_pool = spawn_foreground_decode_pool(budget_cfg.max_concurrent_decodes);
+        let prefetch_pool = spawn_prefetch_pool(budget_cfg.max_concurrent_prefetches);
         let now = Instant::now();
 
         let mut app = Self {
             config,
             navigator: FolderNavigator::default(),
+            browse_direction: BrowseDirection::Forward,
             cache: ImageCache::default(),
             inflight_budget,
             loader: LoadCoordinator::default(),
             inflight_prefetch_paths: HashSet::new(),
+            decode_pool,
+            prefetch_pool,
             active_image: None,
             active_render: None,
             gpu_textures: GpuTextureCache::new(
@@ -680,7 +797,7 @@ impl LuminaApp {
     }
 
     pub fn mark_active_draw_submitted(&mut self) {
-        if !self.active_req_drawn {
+        if !self.session.is_loading && !self.active_req_drawn {
             self.active_req_drawn = true;
             crate::startup_prof::mark_req(self.active_req_id, "draw_submitted");
             if crate::startup_prof::is_enabled() {
@@ -805,7 +922,7 @@ impl LuminaApp {
         let key = (render.id, frame_idx);
 
         if let Some(handle) = self.gpu_textures.get_and_touch(&key) {
-            if !self.active_req_drawn {
+            if !self.session.is_loading && !self.active_req_drawn {
                 crate::startup_prof::mark_req(self.active_req_id, "tex_cache_hit");
             }
             return Some((paint_key, handle.id(), has_alpha, eff_w, eff_h, transform));
@@ -1591,40 +1708,27 @@ impl LuminaApp {
         }
 
         let budget_tracker = self.inflight_budget.clone();
-        let (handle, joined_prefetch) = match self
-            .loader
-            .acquire(key.clone(), DecodeRole::Foreground)
-        {
-            AcquireJob::Joined {
-                handle,
-                promoted_to_foreground,
-            } => (handle, promoted_to_foreground),
-            AcquireJob::Spawn {
-                handle, completer, ..
-            } => {
-                let target_path = path.clone();
-                let bg_budget = budget_tracker.clone();
-                let ctx_wake = ctx.clone();
-                thread::Builder::new()
-                    .name("lumina-decode".into())
-                    .spawn(move || {
-                        let cfg = bg_budget.config();
-                        let est = estimate_decoded_frame_bytes(&target_path)
-                            .min(cfg.max_single_image_bytes);
-                        block_on_simple(run_foreground_job(bg_budget, est, completer, move || {
-                            LoadedImage::load_from_path_with_budget_prof(
-                                &target_path,
-                                &cfg,
-                                DecodeRole::Foreground,
-                                req_id,
-                            )
-                        }));
-                        ctx_wake.request_repaint();
-                    })
-                    .ok();
-                (handle, false)
-            }
-        };
+        let (handle, joined_prefetch) =
+            match self.loader.acquire(key.clone(), DecodeRole::Foreground) {
+                AcquireJob::Joined {
+                    handle,
+                    promoted_to_foreground,
+                } => (handle, promoted_to_foreground),
+                AcquireJob::Spawn {
+                    handle, completer, ..
+                } => {
+                    self.decode_pool.push(ForegroundDecodeTask {
+                        generation,
+                        req_id,
+                        path: path.clone(),
+                        completer,
+                        budget: budget_tracker,
+                        latest_load_gen: self.latest_load_gen.clone(),
+                        ctx: ctx.clone(),
+                    });
+                    (handle, false)
+                }
+            };
 
         self.active_load = Some(ActiveLoadWait::SharedJob {
             generation,
@@ -1774,10 +1878,13 @@ impl LuminaApp {
         ctx.request_repaint();
     }
 
-    /// Pure in-memory UI prefetch dispatch — zero synchronous `fs::metadata` or file-header reads
-    /// on the UI thread (R2-07!).
+    /// Pure in-memory UI prefetch dispatch prioritized along `self.browse_direction`,
+    /// bounded by a persistent `PrefetchPool` so neither UI thread I/O nor cross-directory
+    /// header-probe concurrency can ever spike (R2-07 + PERF-04!).
     fn schedule_prefetch(&mut self, ctx: &egui::Context) {
-        let targets = self.navigator.prefetch_targets();
+        let targets = self
+            .navigator
+            .prefetch_targets_for_direction(self.browse_direction);
         let cfg = self.inflight_budget.config();
         let current_epoch = self.loader.directory_epoch();
 
@@ -1793,62 +1900,44 @@ impl LuminaApp {
             }
 
             self.inflight_prefetch_paths.insert(target.clone());
-            let coord_handle = self.loader.prefetch_handle();
-            let bg_budget = self.inflight_budget.clone();
-            let tx = self.bg_tx.clone();
-            let ctx_wake = ctx.clone();
-            thread::Builder::new()
-                .name("lumina-prefetch".into())
-                .spawn(move || {
-                    let outcome = run_prefetched_probe_and_decode(
-                        &coord_handle,
-                        &bg_budget,
-                        current_epoch,
-                        || {
-                            let key = LoadKey::from_path(target.clone());
-                            let est = estimate_decoded_frame_bytes(&key.path);
-                            (key, est)
-                        },
-                        |key| {
-                            LoadedImage::load_from_path_with_budget(
-                                &key.path,
-                                &cfg,
-                                DecodeRole::Prefetch,
-                            )
-                        },
-                    );
-                    let _ = tx.send(BgEvent::PrefetchDone {
-                        path: target,
-                        epoch: current_epoch,
-                        outcome,
-                    });
-                    ctx_wake.request_repaint();
-                })
-                .ok();
+            self.prefetch_pool.push(PrefetchTask {
+                target,
+                epoch: current_epoch,
+                coord_handle: self.loader.prefetch_handle(),
+                budget: self.inflight_budget.clone(),
+                tx: self.bg_tx.clone(),
+                ctx: ctx.clone(),
+            });
         }
     }
 
     // ---- Navigation, Zoom, Transform, Sort, Theme, File Actions ----
 
     pub fn next_image(&mut self, ctx: &egui::Context) {
+        self.browse_direction = BrowseDirection::Forward;
         if let Some(path) = self.navigator.next() {
             self.load_image(path, ctx);
         }
     }
 
     pub fn prev_image(&mut self, ctx: &egui::Context) {
+        self.browse_direction = BrowseDirection::Backward;
         if let Some(path) = self.navigator.prev() {
             self.load_image(path, ctx);
         }
     }
 
+    #[allow(dead_code)]
     pub fn first_image(&mut self, ctx: &egui::Context) {
+        self.browse_direction = BrowseDirection::Forward;
         if let Some(path) = self.navigator.first() {
             self.load_image(path, ctx);
         }
     }
 
+    #[allow(dead_code)]
     pub fn last_image(&mut self, ctx: &egui::Context) {
+        self.browse_direction = BrowseDirection::Backward;
         if let Some(path) = self.navigator.last() {
             self.load_image(path, ctx);
         }
@@ -2240,8 +2329,10 @@ impl LuminaApp {
             self.open_path(&first_path, ctx);
         }
 
-        // Keyboard shortcuts
+        // Keyboard shortcuts: coalesce multiple navigation presses arriving within the same
+        // input frame so navigator position updates live and only the final target dispatches!
         let events = ctx.input(|i| i.events.clone());
+        let mut pending_nav_target: Option<PathBuf> = None;
         for ev in events {
             match ev {
                 Event::Copy => self.copy_current_image(),
@@ -2266,12 +2357,32 @@ impl LuminaApp {
 
                         (false, _, Key::ArrowRight)
                         | (false, false, Key::D)
-                        | (false, _, Key::PageDown) => self.next_image(ctx),
+                        | (false, _, Key::PageDown) => {
+                            self.browse_direction = BrowseDirection::Forward;
+                            if let Some(p) = self.navigator.next() {
+                                pending_nav_target = Some(p);
+                            }
+                        }
                         (false, _, Key::ArrowLeft)
                         | (false, false, Key::A)
-                        | (false, _, Key::PageUp) => self.prev_image(ctx),
-                        (false, _, Key::Home) => self.first_image(ctx),
-                        (false, _, Key::End) => self.last_image(ctx),
+                        | (false, _, Key::PageUp) => {
+                            self.browse_direction = BrowseDirection::Backward;
+                            if let Some(p) = self.navigator.prev() {
+                                pending_nav_target = Some(p);
+                            }
+                        }
+                        (false, _, Key::Home) => {
+                            self.browse_direction = BrowseDirection::Forward;
+                            if let Some(p) = self.navigator.first() {
+                                pending_nav_target = Some(p);
+                            }
+                        }
+                        (false, _, Key::End) => {
+                            self.browse_direction = BrowseDirection::Backward;
+                            if let Some(p) = self.navigator.last() {
+                                pending_nav_target = Some(p);
+                            }
+                        }
 
                         (false, _, Key::Plus | Key::Equals) => self.zoom_step(true),
                         (false, _, Key::Minus) => self.zoom_step(false),
@@ -2309,6 +2420,9 @@ impl LuminaApp {
                 }
                 _ => {}
             }
+        }
+        if let Some(target) = pending_nav_target {
+            self.load_image(target, ctx);
         }
     }
 

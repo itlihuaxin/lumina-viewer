@@ -201,6 +201,13 @@ pub fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowseDirection {
+    #[default]
+    Forward,
+    Backward,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct FolderNavigator {
     pub directory: Option<PathBuf>,
@@ -391,7 +398,15 @@ impl FolderNavigator {
         self.entries.get(new_idx).cloned()
     }
 
+    #[allow(dead_code)]
     pub fn prefetch_targets(&self) -> Vec<PathBuf> {
+        self.prefetch_targets_for_direction(BrowseDirection::Forward)
+    }
+
+    /// Returns prefetch candidates prioritized along the user's most recent browsing direction
+    /// so a 1-slot prefetch budget always prefetches the next likely image when browsing backward
+    /// as well as forward (PERF-04).
+    pub fn prefetch_targets_for_direction(&self, direction: BrowseDirection) -> Vec<PathBuf> {
         let Some(idx) = self.current_index else {
             return Vec::new();
         };
@@ -399,12 +414,16 @@ impl FolderNavigator {
         if len <= 1 {
             return Vec::new();
         }
+        let next1 = (idx + 1) % len;
+        let next2 = (idx + 2) % len;
+        let prev1 = if idx == 0 { len - 1 } else { idx - 1 };
+        let prev2 = if prev1 == 0 { len - 1 } else { prev1 - 1 };
+
+        let candidates = match direction {
+            BrowseDirection::Forward => [next1, prev1, next2],
+            BrowseDirection::Backward => [prev1, next1, prev2],
+        };
         let mut out = Vec::with_capacity(3);
-        let candidates = [
-            (idx + 1) % len,
-            if idx == 0 { len - 1 } else { idx - 1 },
-            (idx + 2) % len,
-        ];
         for c in candidates {
             if c != idx {
                 let p = &self.entries[c];
@@ -618,6 +637,39 @@ mod tests {
         assert_eq!(
             date_modified_group_bucket(NaiveDate::from_ymd_opt(2023, 1, 1).unwrap(), today),
             8 // 更早
+        );
+    }
+
+    #[test]
+    fn test_perf_04_directional_prefetch_matches_forward_and_backward_browsing() {
+        let nav = FolderNavigator {
+            directory: Some(PathBuf::from(r"C:\Photos")),
+            entries: (0..6)
+                .map(|i| PathBuf::from(format!(r"C:\Photos\img_{i}.jpg")))
+                .collect(),
+            current_index: Some(3),
+            sort_options: SortOptions::default(),
+            synced_from_explorer: false,
+        };
+
+        let fwd = nav.prefetch_targets_for_direction(BrowseDirection::Forward);
+        assert_eq!(
+            fwd,
+            vec![
+                PathBuf::from(r"C:\Photos\img_4.jpg"),
+                PathBuf::from(r"C:\Photos\img_2.jpg"),
+                PathBuf::from(r"C:\Photos\img_5.jpg"),
+            ]
+        );
+
+        let bwd = nav.prefetch_targets_for_direction(BrowseDirection::Backward);
+        assert_eq!(
+            bwd,
+            vec![
+                PathBuf::from(r"C:\Photos\img_2.jpg"),
+                PathBuf::from(r"C:\Photos\img_4.jpg"),
+                PathBuf::from(r"C:\Photos\img_1.jpg"),
+            ]
         );
     }
 }

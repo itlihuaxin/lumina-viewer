@@ -4,11 +4,100 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::UNIX_EPOCH;
 
 use crate::image_engine::budget::{BudgetPermit, DecodeRole, InflightBudget};
+
+struct LatestSlotState<T> {
+    pending: Option<T>,
+    closed: bool,
+    coalesced_count: u64,
+}
+
+/// Bounded 1-slot latest-wins concurrent mailbox for foreground decode, path probe, and
+/// directional prefetch worker pools (PERF-04).
+/// - First input starts immediately on an idle worker (zero fixed debounce).
+/// - While workers are busy, continuous inputs overwrite the single unstarted slot so
+///   superseded intermediate targets are dropped before probing/decoding and never replayed.
+pub struct LatestSlot<T> {
+    inner: Arc<(Mutex<LatestSlotState<T>>, Condvar)>,
+}
+
+impl<T> Clone for LatestSlot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<T> Default for LatestSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> LatestSlot<T> {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(LatestSlotState {
+                    pending: None,
+                    closed: false,
+                    coalesced_count: 0,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    /// Replaces any unstarted pending item with `item` and wakes one worker.
+    /// Returns `true` if an unstarted item was overwritten (coalesced).
+    pub fn push(&self, item: T) -> bool {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        if guard.closed {
+            return false;
+        }
+        let coalesced = guard.pending.replace(item).is_some();
+        if coalesced {
+            guard.coalesced_count = guard.coalesced_count.saturating_add(1);
+        }
+        cv.notify_one();
+        coalesced
+    }
+
+    /// Blocks a worker until a pending item arrives or the slot is closed.
+    pub fn take_blocking(&self) -> Option<T> {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        loop {
+            if let Some(item) = guard.pending.take() {
+                return Some(item);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn close(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.closed = true;
+        guard.pending = None;
+        cv.notify_all();
+    }
+
+    #[allow(dead_code)]
+    pub fn coalesced_count(&self) -> u64 {
+        self.inner.0.lock().unwrap().coalesced_count
+    }
+}
 
 /// Lightweight file version fingerprint based on size & modification timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1203,5 +1292,192 @@ mod tests {
         assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
         assert_eq!(budget.snapshot().active_count, 0);
         assert_eq!(coord.inflight_count(), 0);
+    }
+
+    #[test]
+    fn test_perf_04_rapid_hold_reverse_coalesces_unstarted_and_never_replays_stale() {
+        use std::sync::Barrier;
+        use std::thread;
+        use std::time::Duration;
+
+        // 1-worker latest-wins decode queue simulating rapid holding Right (0..20) then reversing Left (19..15)
+        let slot: LatestSlot<(u64, usize)> = LatestSlot::new();
+        let worker_slot = slot.clone();
+        let started_first = Arc::new(Barrier::new(2));
+        let release_first = Arc::new(Barrier::new(2));
+        let started_first_w = started_first.clone();
+        let release_first_w = release_first.clone();
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let latest_gen_w = latest_gen.clone();
+        let executed = Arc::new(Mutex::new(Vec::<(u64, usize)>::new()));
+        let executed_w = executed.clone();
+
+        let worker = thread::spawn(move || {
+            let mut first = true;
+            while let Some((gen_id, img_idx)) = worker_slot.take_blocking() {
+                if first {
+                    first = false;
+                    started_first_w.wait();
+                    release_first_w.wait();
+                } else if latest_gen_w.load(AtomicOrdering::Acquire) != gen_id {
+                    continue;
+                }
+                executed_w.lock().unwrap().push((gen_id, img_idx));
+            }
+        });
+
+        // 1. First keypress (img 1) MUST start immediately with zero debounce!
+        latest_gen.store(1, AtomicOrdering::Release);
+        assert!(!slot.push((1, 1)));
+        started_first.wait();
+
+        // 2. While img 1 is decoding, user holds Right through 2..=20 then reverses Left back to 15
+        let mut gen_id = 1u64;
+        for idx in (2..=20).chain((15..=19).rev()) {
+            gen_id += 1;
+            latest_gen.store(gen_id, AtomicOrdering::Release);
+            slot.push((gen_id, idx));
+        }
+        let final_gen = gen_id;
+
+        // Release img 1 -> worker MUST jump directly to final target (idx=15) without replaying 2..20!
+        release_first.wait();
+        for _ in 0..100 {
+            if executed.lock().unwrap().len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        slot.close();
+        worker.join().unwrap();
+
+        let ran = executed.lock().unwrap().clone();
+        assert_eq!(
+            ran.len(),
+            2,
+            "must execute only first immediate input and final target, got {ran:?}"
+        );
+        assert_eq!(ran[0], (1, 1));
+        assert_eq!(ran[1], (final_gen, 15));
+        assert!(
+            slot.coalesced_count() >= 22,
+            "intermediate unstarted targets must be coalesced before decoding (got {})",
+            slot.coalesced_count()
+        );
+    }
+
+    #[test]
+    fn test_perf_04_bounded_probe_and_decode_concurrency_across_directory_switches() {
+        use crate::image_engine::budget::DecodeBudget;
+        use std::thread;
+        use std::time::Duration;
+
+        // Single persistent prefetch worker fed by LatestSlot: even if directories switch 6 times
+        // rapidly, actual concurrent header probes + decodes NEVER exceed 1!
+        let slot: LatestSlot<(u64, PathBuf)> = LatestSlot::new();
+        let worker_slot = slot.clone();
+        let mut coord: LoadCoordinator<String> = LoadCoordinator::default();
+        let handle = coord.prefetch_handle();
+        let budget = InflightBudget::new(DecodeBudget {
+            max_concurrent_decodes: 2,
+            max_concurrent_prefetches: 1,
+            max_inflight_bytes: 64_000,
+            max_prefetch_entry_bytes: 32_000,
+            ..DecodeBudget::default()
+        });
+        let bg_budget = budget.clone();
+        let cur_conc = Arc::new(AtomicUsize::new(0));
+        let max_conc = Arc::new(AtomicUsize::new(0));
+        let cur_conc_w = cur_conc.clone();
+        let max_conc_w = max_conc.clone();
+        let completed_epochs = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let completed_w = completed_epochs.clone();
+
+        let worker = thread::spawn(move || {
+            while let Some((epoch, path)) = worker_slot.take_blocking() {
+                if !handle.is_epoch_current(epoch) {
+                    continue;
+                }
+                let out = run_prefetched_probe_and_decode(
+                    &handle,
+                    &bg_budget,
+                    epoch,
+                    || {
+                        let c = cur_conc_w.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_conc_w.fetch_max(c, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(25));
+                        cur_conc_w.fetch_sub(1, Ordering::SeqCst);
+                        (make_key(path.to_str().unwrap(), epoch), 8_000)
+                    },
+                    |k| Ok(format!("decoded:{}", k.path.display())),
+                );
+                if out.is_some() {
+                    completed_w.lock().unwrap().push(epoch);
+                }
+            }
+        });
+
+        // Rapidly switch across 6 directories while pushing prefetch candidates
+        let mut final_epoch = 0;
+        for d in 0..6u64 {
+            let dir = PathBuf::from(format!(r"C:\Dir{d}"));
+            coord.set_directory(Some(&dir));
+            final_epoch = coord.directory_epoch();
+            slot.push((final_epoch, dir.join("next.jpg")));
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Wait for final epoch to complete
+        for _ in 0..100 {
+            if completed_epochs.lock().unwrap().contains(&final_epoch) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        slot.close();
+        worker.join().unwrap();
+
+        assert_eq!(
+            max_conc.load(Ordering::SeqCst),
+            1,
+            "actual probe/decode concurrency across rapid directory switches must stay <= 1"
+        );
+        assert!(completed_epochs.lock().unwrap().contains(&final_epoch));
+    }
+
+    #[test]
+    fn test_perf_04_same_path_file_update_reloads_newer_version_and_blocks_older_result() {
+        use std::fs;
+        use std::thread;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("lumina_perf04_update_{unique}.png"));
+        fs::write(&path, b"version-1-bytes").unwrap();
+        let key_v1 = LoadKey::from_path(path.clone());
+
+        let mut cache = ImageCache::new(4, 1_000_000);
+        cache.insert(key_v1.clone(), dummy_loaded(path.to_str().unwrap(), 1024));
+        assert!(cache.get_key(&key_v1).is_some());
+
+        // Overwrite same path with different size & timestamp -> FileVersion MUST change
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&path, b"version-2-longer-updated-bytes-payload").unwrap();
+        let key_v2 = LoadKey::from_path(path.clone());
+        let _ = fs::remove_file(&path);
+
+        assert_ne!(key_v1.version, key_v2.version);
+        assert!(
+            cache.get_key(&key_v2).is_none(),
+            "cache MUST miss stale v1 when file on disk updated to v2"
+        );
+        // Inserting v2 evicts stale v1 for the same path
+        let evicted = cache.insert(key_v2.clone(), dummy_loaded(path.to_str().unwrap(), 2048));
+        assert_eq!(evicted.len(), 1);
+        assert!(cache.get_key(&key_v2).is_some());
+        assert!(cache.get_key(&key_v1).is_none());
     }
 }
